@@ -721,7 +721,7 @@ def dashboard():
     # Calculate Data for OSG Customer Complaint Report
     now = get_ist_now().replace(tzinfo=None)
     report_stats = {
-        'pending': {'lt10': 0, 'gt10': 0, 'gt30': 0, 'gt60': 0, 'total': 0},
+        'pending': {'lt5': 0, 'gt5': 0, 'gt10': 0, 'total': 0},
         'completed': 0,
         'rejected': 0,
         'replacement_mail': {'lt10': 0, 'gt10': 0, 'gt30': 0, 'gt60': 0, 'total': 0},
@@ -775,14 +775,12 @@ def dashboard():
         else:
             report_stats['pending']['total'] += 1
             report_stats['grand_total_status'] += 1
-            if age <= 10:
-                report_stats['pending']['lt10'] += 1
-            elif age <= 30:
-                report_stats['pending']['gt10'] += 1
-            elif age <= 60:
-                report_stats['pending']['gt30'] += 1
+            if age <= 5:
+                report_stats['pending']['lt5'] += 1
+            elif age <= 10:
+                report_stats['pending']['gt5'] += 1
             else:
-                report_stats['pending']['gt60'] += 1
+                report_stats['pending']['gt10'] += 1
 
         # REPLACEMENT column logic — waterfall: place claim at its CURRENT highest completed step
         # Aging buckets use claim_settled_date-based age (repl_age)
@@ -869,7 +867,7 @@ def download_report():
     now = get_ist_now().replace(tzinfo=None)
 
     report_stats = {
-        'pending': {'lt10': 0, 'gt10': 0, 'gt30': 0, 'gt60': 0, 'total': 0},
+        'pending': {'lt5': 0, 'gt5': 0, 'gt10': 0, 'total': 0},
         'completed': 0,
         'rejected': 0,
         'replacement_mail': {'lt10': 0, 'gt10': 0, 'gt30': 0, 'gt60': 0, 'total': 0},
@@ -902,14 +900,12 @@ def download_report():
         else:
             report_stats['pending']['total'] += 1
             report_stats['grand_total_status'] += 1
-            if age <= 10:
-                report_stats['pending']['lt10'] += 1
-            elif age <= 30:
-                report_stats['pending']['gt10'] += 1
-            elif age <= 60:
-                report_stats['pending']['gt30'] += 1
+            if age <= 5:
+                report_stats['pending']['lt5'] += 1
+            elif age <= 10:
+                report_stats['pending']['gt5'] += 1
             else:
-                report_stats['pending']['gt60'] += 1
+                report_stats['pending']['gt10'] += 1
 
         # Exclude non-replacement resolved/cancelled/rejected claims even if legacy mail_sent_to_store=True
         if (is_replacement_claim or c.mail_sent_to_store) and status not in NON_REPLACEMENT_STATUSES:
@@ -965,72 +961,70 @@ def download_report():
 
     # ── Column widths ──
     ws.set_column(0, 0, 22)   # STATUS
-    ws.set_column(1, 4, 8)    # <10 >10 >30 >60
-    ws.set_column(5, 5, 10)   # TOTAL
-    ws.set_column(6, 6, 36)   # REPLACEMENT label
-    ws.set_column(7, 10, 8)   # <10 >10 >30 >60
-    ws.set_column(11, 11, 10) # TOTAL
+    ws.set_column(1, 3, 8)    # <5 >5 >10
+    ws.set_column(4, 4, 10)   # TOTAL
+    ws.set_column(5, 5, 36)   # REPLACEMENT label
+    ws.set_column(6, 9, 8)    # <10 >10 >30 >60
+    ws.set_column(10, 10, 10) # TOTAL
     ws.set_row(0, 22)          # title row height
     for r in range(1, 10):
         ws.set_row(r, 18)
 
-    # ── Row 0: Title (A1:L1) ──
-    ws.merge_range('A1:L1', f'OSG CUSTOMER COMPLAINT REPORT {report_stats["report_date"]}', fmt_title)
+    # ── Row 0: Title (A1:K1) ──
+    ws.merge_range('A1:K1', f'OSG CUSTOMER COMPLAINT REPORT {report_stats["report_date"]}', fmt_title)
 
     # ── Row 1: Column group headers ──
     ws.merge_range('A2:A3', 'STATUS',      fmt_blue)
-    ws.merge_range('B2:F2', 'COUNT',       fmt_blue)
-    ws.merge_range('G2:G3', 'REPLACEMENT', fmt_blue)
-    ws.merge_range('H2:L2', 'COUNT',       fmt_blue)
+    ws.merge_range('B2:E2', 'COUNT',       fmt_blue)
+    ws.merge_range('F2:F3', 'REPLACEMENT', fmt_blue)
+    ws.merge_range('G2:K2', 'COUNT',       fmt_blue)
 
-    # ── Row 2: Sub-headers <10 >10 >30 >60 TOTAL ──
-    ws.write('B3', '<10',   fmt_green)
-    ws.write('C3', '>10',   fmt_orange)
-    ws.write('D3', '>30',   fmt_deep_orange)
-    ws.write('E3', '>60',   fmt_red)
-    ws.write('F3', 'TOTAL', fmt_blue)
-    ws.write('H3', '<10',   fmt_green)
-    ws.write('I3', '>10',   fmt_orange)
-    ws.write('J3', '>30',   fmt_deep_orange)
-    ws.write('K3', '>60',   fmt_red)
-    ws.write('L3', 'TOTAL', fmt_blue)
+    # ── Row 2: Sub-headers (<5 >5 >10 TOTAL | <10 >10 >30 >60 TOTAL) ──
+    ws.write('B3', '<5',    fmt_green)
+    ws.write('C3', '>5',    fmt_orange)
+    ws.write('D3', '>10',   fmt_red)
+    ws.write('E3', 'TOTAL', fmt_blue)
+    ws.write('G3', '<10',   fmt_green)
+    ws.write('H3', '>10',   fmt_orange)
+    ws.write('I3', '>30',   fmt_deep_orange)
+    ws.write('J3', '>60',   fmt_red)
+    ws.write('K3', 'TOTAL', fmt_blue)
 
     # ── Data rows (rows 3-6, i.e. Excel rows 4-7) ──
     # PENDING row
     ws.write('A4', 'PENDING',                                     fmt_bold)
-    ws.write('B4', report_stats['pending']['lt10'],               fmt_normal)
-    ws.write('C4', report_stats['pending']['gt10'],               fmt_normal)
-    ws.write('D4', report_stats['pending']['gt30'],               fmt_normal)
-    ws.write('E4', report_stats['pending']['gt60'],               fmt_normal)
-    ws.write('F4', report_stats['pending']['total'],              fmt_bold)
-    ws.write('G4', 'REPLACEMENT MAIL SENT TO STORE',              fmt_normal)
-    ws.write('H4', report_stats['replacement_mail']['lt10'],      fmt_normal)
-    ws.write('I4', report_stats['replacement_mail']['gt10'],      fmt_normal)
-    ws.write('J4', report_stats['replacement_mail']['gt30'],      fmt_normal)
-    ws.write('K4', report_stats['replacement_mail']['gt60'],      fmt_normal)
-    ws.write('L4', report_stats['replacement_mail']['total'],     fmt_bold)
+    ws.write('B4', report_stats['pending']['lt5'],                fmt_normal)
+    ws.write('C4', report_stats['pending']['gt5'],                fmt_normal)
+    ws.write('D4', report_stats['pending']['gt10'],               fmt_normal)
+    ws.write('E4', report_stats['pending']['total'],              fmt_bold)
+    ws.write('F4', 'REPLACEMENT MAIL SENT TO STORE',              fmt_normal)
+    ws.write('G4', report_stats['replacement_mail']['lt10'],      fmt_normal)
+    ws.write('H4', report_stats['replacement_mail']['gt10'],      fmt_normal)
+    ws.write('I4', report_stats['replacement_mail']['gt30'],      fmt_normal)
+    ws.write('J4', report_stats['replacement_mail']['gt60'],      fmt_normal)
+    ws.write('K4', report_stats['replacement_mail']['total'],     fmt_bold)
 
     # COMPLETED row
     ws.write('A5', 'COMPLETED',                                    fmt_bold)
-    ws.merge_range('B5:F5', report_stats['completed'],             fmt_normal)
-    ws.write('G5', 'GST INVOICE BILLED',                           fmt_normal)
-    ws.merge_range('H5:L5', report_stats['gst_invoice'],           fmt_normal)
+    ws.merge_range('B5:E5', report_stats['completed'],             fmt_normal)
+    ws.write('F5', 'GST INVOICE BILLED',                           fmt_normal)
+    ws.merge_range('G5:K5', report_stats['gst_invoice'],           fmt_normal)
 
-    # REJECTED rows (merged A:F across 3 rows)
+    # REJECTED rows (merged A:E across 3 rows)
     ws.merge_range('A6:A8', 'REJECTED',                            fmt_bold)
-    ws.merge_range('B6:F8', report_stats['rejected'],              fmt_normal)
-    ws.write('G6', 'PENDING SETTLEMENT FROM OSG',                  fmt_peach)
-    ws.merge_range('H6:L6', report_stats['pending_settlement_osg'], fmt_normal)
-    ws.write('G7', 'SETTLEMENT MAIL SENT TO myG ACCOUNTS',         fmt_normal)
-    ws.merge_range('H7:L7', report_stats['settlement_mail_accounts'], fmt_normal)
-    ws.write('G8', 'SETTLED WITH ACCOUNTS',                        fmt_normal)
-    ws.merge_range('H8:L8', report_stats['settled_accounts'],      fmt_normal)
+    ws.merge_range('B6:E8', report_stats['rejected'],              fmt_normal)
+    ws.write('F6', 'PENDING SETTLEMENT FROM OSG',                  fmt_peach)
+    ws.merge_range('G6:K6', report_stats['pending_settlement_osg'], fmt_normal)
+    ws.write('F7', 'SETTLEMENT MAIL SENT TO myG ACCOUNTS',         fmt_normal)
+    ws.merge_range('G7:K7', report_stats['settlement_mail_accounts'], fmt_normal)
+    ws.write('F8', 'SETTLED WITH ACCOUNTS',                        fmt_normal)
+    ws.merge_range('G8:K8', report_stats['settled_accounts'],      fmt_normal)
 
     # GRAND TOTAL row
     ws.write('A9', 'GRAND TOTAL',                                  fmt_blue_bg)
-    ws.merge_range('B9:F9', report_stats['grand_total_status'],    fmt_blue_bg)
-    ws.write('G9', 'GRAND TOTAL',                                  fmt_blue_bg)
-    ws.merge_range('H9:L9', report_stats['grand_total_replacement'], fmt_blue_bg)
+    ws.merge_range('B9:E9', report_stats['grand_total_status'],    fmt_blue_bg)
+    ws.write('F9', 'GRAND TOTAL',                                  fmt_blue_bg)
+    ws.merge_range('G9:K9', report_stats['grand_total_replacement'], fmt_blue_bg)
 
     workbook.close()
     output.seek(0)
@@ -2167,7 +2161,7 @@ def claim_status():
     avg_tat = round(sum(tat_values) / len(tat_values)) if tat_values else 0
 
     report_stats = {
-        'pending': {'lt10': 0, 'gt10': 0, 'gt30': 0, 'gt60': 0, 'total': 0},
+        'pending': {'lt5': 0, 'gt5': 0, 'gt10': 0, 'total': 0},
         'completed': 0,
         'rejected': 0,
         'replacement_mail': {'lt10': 0, 'gt10': 0, 'gt30': 0, 'gt60': 0, 'total': 0},
@@ -2196,14 +2190,12 @@ def claim_status():
         else:
             report_stats['pending']['total'] += 1
             report_stats['grand_total_status'] += 1
-            if age <= 10:
-                report_stats['pending']['lt10'] += 1
-            elif age <= 30:
-                report_stats['pending']['gt10'] += 1
-            elif age <= 60:
-                report_stats['pending']['gt30'] += 1
+            if age <= 5:
+                report_stats['pending']['lt5'] += 1
+            elif age <= 10:
+                report_stats['pending']['gt5'] += 1
             else:
-                report_stats['pending']['gt60'] += 1
+                report_stats['pending']['gt10'] += 1
 
         if ("replacement" in status or c.mail_sent_to_store) and status not in NON_REPLACEMENT_STATUSES:
             if c.settled_with_accounts:
