@@ -93,67 +93,71 @@
     <table class="osg-report-table">
         <thead>
             <tr>
-                <th colspan="10" class="bg-yellow">OSG CUSTOMER COMPLAINT REPORT {{ report_stats.report_date }}</th>
+                <th colspan="12" class="bg-yellow">OSG CUSTOMER COMPLAINT REPORT {{ report_stats.report_date }}</th>
             </tr>
             <tr>
                 <th class="bg-lightblue" rowspan="2">STATUS</th>
-                <th class="bg-lightblue" colspan="4">COUNT</th>
+                <th class="bg-lightblue" colspan="5">COUNT</th>
                 <th class="bg-lightblue" rowspan="2">REPLACEMENT</th>
-                <th class="bg-lightblue" colspan="4">COUNT</th>
+                <th class="bg-lightblue" colspan="5">COUNT</th>
             </tr>
             <tr>
-                <th class="bg-green">&lt;5</th>
-                <th class="bg-darkorange">&gt;5</th>
-                <th class="bg-red">&gt;10</th>
+                <th class="bg-green">&lt;10</th>
+                <th class="bg-darkorange">&gt;10</th>
+                <th class="bg-deeporange">&gt;30</th>
+                <th class="bg-red">&gt;60</th>
                 <th class="bg-lightblue">TOTAL</th>
-                <th class="bg-green">&lt;5</th>
-                <th class="bg-darkorange">&gt;5</th>
-                <th class="bg-red">&gt;10</th>
+                <th class="bg-green">&lt;10</th>
+                <th class="bg-darkorange">&gt;10</th>
+                <th class="bg-deeporange">&gt;30</th>
+                <th class="bg-red">&gt;60</th>
                 <th class="bg-lightblue">TOTAL</th>
             </tr>
         </thead>
         <tbody>
             <tr>
                 <td class="row-title">PENDING</td>
-                <td>{{ report_stats.pending.lt5 }}</td>
-                <td>{{ report_stats.pending.gt5 }}</td>
+                <td>{{ report_stats.pending.lt10 }}</td>
                 <td>{{ report_stats.pending.gt10 }}</td>
+                <td>{{ report_stats.pending.gt30 }}</td>
+                <td>{{ report_stats.pending.gt60 }}</td>
                 <td><strong>{{ report_stats.pending.total }}</strong></td>
                 
                 <td>REPLACEMENT MAIL SENT TO STORE</td>
-                <td>{{ report_stats.replacement_mail.lt5 }}</td>
-                <td>{{ report_stats.replacement_mail.gt5 }}</td>
+                <td>{{ report_stats.replacement_mail.lt10 }}</td>
                 <td>{{ report_stats.replacement_mail.gt10 }}</td>
+                <td>{{ report_stats.replacement_mail.gt30 }}</td>
+                <td>{{ report_stats.replacement_mail.gt60 }}</td>
                 <td><strong>{{ report_stats.replacement_mail.total }}</strong></td>
             </tr>
             <tr>
                 <td class="row-title">COMPLETED</td>
-                <td colspan="4">{{ report_stats.completed }}</td>
+                <td colspan="5">{{ report_stats.completed }}</td>
                 
                 <td>GST INVOICE BILLED</td>
-                <td colspan="4">{{ report_stats.gst_invoice.total }}</td>
+                <td colspan="5">{{ report_stats.gst_invoice.total }}</td>
             </tr>
             <tr>
                 <td rowspan="3" class="row-title">REJECTED</td>
-                <td rowspan="3" colspan="4">{{ report_stats.rejected }}</td>
+                <td rowspan="3" colspan="5">{{ report_stats.rejected }}</td>
                 
                 <td class="bg-peach">PENDING SETTLEMENT FROM OSG</td>
-                <td colspan="4">{{ report_stats.pending_settlement_osg.total }}</td>
+                <td colspan="5">{{ report_stats.pending_settlement_osg.total }}</td>
             </tr>
             <tr>
                 <td>SETTLEMENT MAIL SENT TO myG ACCOUNTS</td>
-                <td colspan="4">{{ report_stats.settlement_mail_accounts.total }}</td>
+                <td colspan="5">{{ report_stats.settlement_mail_accounts.total }}</td>
             </tr>
             <tr>
                 <td>SETTLED WITH ACCOUNTS</td>
-                <td colspan="4">{{ report_stats.settled_accounts }}</td>
+                <td colspan="5">{{ report_stats.settled_accounts }}</td>
             </tr>
             <tr>
                 <td class="bg-lightblue row-title">GRAND TOTAL</td>
-                <td colspan="4" class="bg-lightblue">{{ report_stats.grand_total_status }}</td>
+                <td colspan="5" class="bg-lightblue">{{ report_stats.grand_total_status }}</td>
                 
                 <td class="bg-lightblue row-title">GRAND TOTAL</td>
-                <td colspan="4" class="bg-lightblue">{{ report_stats.grand_total_replacement }}</td>
+                <td colspan="5" class="bg-lightblue">{{ report_stats.grand_total_replacement }}</td>
             </tr>
         </tbody>
     </table>

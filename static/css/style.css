@@ -1201,6 +1201,10 @@ body {
     background-color: #ffc000;
 }
 
+.osg-report-table .bg-deeporange {
+    background-color: #ff7b00;
+}
+
 .osg-report-table .bg-red {
     background-color: #ff0000;
 }

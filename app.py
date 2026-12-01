@@ -681,6 +681,26 @@ def fetch_claims_from_db(force_refresh=False):
         logging.error(f"[PG_FALLBACK] PostgreSQL fallback failed: {e}")
     return []
 
+# Statuses that must never be counted in the REPLACEMENT report section
+# even if a legacy mail_sent_to_store flag was left set in the DB.
+NON_REPLACEMENT_STATUSES = (
+    'cancelled', 'rejected', 'repair completed', 'closed',
+    'no issue/oncall resolution', 'no issue', 'oncall resolution'
+)
+
+def _calc_repl_age(claim, now, fallback_age):
+    """Calculate replacement aging days: claim_settled_date -> mail_sent_to_store_date -> submitted date."""
+    for raw in (claim.claim_settled_date, claim.mail_sent_to_store_date):
+        if raw and str(raw).strip() not in ('', 'nan', 'None'):
+            s = str(raw).strip()[:10]
+            for fmt in ('%Y-%m-%d', '%d-%m-%Y', '%d/%m/%Y'):
+                try:
+                    dt = datetime.datetime.strptime(s, fmt)
+                    return (now - dt).days
+                except (ValueError, TypeError):
+                    continue
+    return fallback_age
+
 # ----------------------
 # ROUTES
 # ----------------------
@@ -701,13 +721,13 @@ def dashboard():
     # Calculate Data for OSG Customer Complaint Report
     now = get_ist_now().replace(tzinfo=None)
     report_stats = {
-        'pending': {'lt5': 0, 'gt5': 0, 'gt10': 0, 'total': 0},
+        'pending': {'lt10': 0, 'gt10': 0, 'gt30': 0, 'gt60': 0, 'total': 0},
         'completed': 0,
         'rejected': 0,
-        'replacement_mail': {'lt5': 0, 'gt5': 0, 'gt10': 0, 'total': 0},
-        'gst_invoice': {'lt5': 0, 'gt5': 0, 'gt10': 0, 'total': 0},
-        'pending_settlement_osg': {'lt5': 0, 'gt5': 0, 'gt10': 0, 'total': 0},
-        'settlement_mail_accounts': {'lt5': 0, 'gt5': 0, 'gt10': 0, 'total': 0},
+        'replacement_mail': {'lt10': 0, 'gt10': 0, 'gt30': 0, 'gt60': 0, 'total': 0},
+        'gst_invoice': {'lt10': 0, 'gt10': 0, 'gt30': 0, 'gt60': 0, 'total': 0},
+        'pending_settlement_osg': {'lt10': 0, 'gt10': 0, 'gt30': 0, 'gt60': 0, 'total': 0},
+        'settlement_mail_accounts': {'lt10': 0, 'gt10': 0, 'gt30': 0, 'gt60': 0, 'total': 0},
         'settled_accounts': 0,
         'grand_total_status': 0,
         'grand_total_replacement': 0,
@@ -736,19 +756,8 @@ def dashboard():
         # Age for STATUS section: today − submitted date
         age = (now - c.created_at.replace(tzinfo=None)).days if c.created_at else 0
 
-        # Age for REPLACEMENT section: today − claim_settled_date (if available), else today − submitted date
-        settled_date_raw = c.claim_settled_date
-        repl_age = age  # default fallback
-        if settled_date_raw and str(settled_date_raw).strip() not in ('', 'nan', 'None'):
-            try:
-                settled_dt = datetime.datetime.strptime(str(settled_date_raw).strip()[:10], '%Y-%m-%d')
-                repl_age = (now - settled_dt).days
-            except Exception:
-                try:
-                    settled_dt = datetime.datetime.strptime(str(settled_date_raw).strip()[:10], '%d-%m-%Y')
-                    repl_age = (now - settled_dt).days
-                except Exception:
-                    repl_age = age  # keep submitted-date age if parsing fails
+        # Age for REPLACEMENT section: today − claim_settled_date → mail_sent_to_store_date → submitted date
+        repl_age = _calc_repl_age(c, now, age)
 
         status = (c.status or "").strip().lower()
         is_replacement_claim = "replacement" in status
@@ -766,26 +775,29 @@ def dashboard():
         else:
             report_stats['pending']['total'] += 1
             report_stats['grand_total_status'] += 1
-            if age <= 5:
-                report_stats['pending']['lt5'] += 1
-            elif age <= 10:
-                report_stats['pending']['gt5'] += 1
-            else:
+            if age <= 10:
+                report_stats['pending']['lt10'] += 1
+            elif age <= 30:
                 report_stats['pending']['gt10'] += 1
+            elif age <= 60:
+                report_stats['pending']['gt30'] += 1
+            else:
+                report_stats['pending']['gt60'] += 1
 
         # REPLACEMENT column logic — waterfall: place claim at its CURRENT highest completed step
         # Aging buckets use claim_settled_date-based age (repl_age)
-        # Exclude cancelled/rejected even if mail_sent_to_store=True (old workflow flag not cleared)
-        if (is_replacement_claim or c.mail_sent_to_store) and status not in ('cancelled', 'rejected'):
+        # Exclude non-replacement resolved/cancelled/rejected claims even if legacy mail_sent_to_store=True
+        if (is_replacement_claim or c.mail_sent_to_store) and status not in NON_REPLACEMENT_STATUSES:
             if c.settled_with_accounts:
                 report_stats['settled_accounts'] += 1
                 report_stats['grand_total_replacement'] += 1
             elif c.settlement_mail_accounts:
                 report_stats['settlement_mail_accounts']['total'] += 1
                 report_stats['grand_total_replacement'] += 1
-                if repl_age <= 5: report_stats['settlement_mail_accounts']['lt5'] += 1
-                elif repl_age <= 10: report_stats['settlement_mail_accounts']['gt5'] += 1
-                else: report_stats['settlement_mail_accounts']['gt10'] += 1
+                if repl_age <= 10: report_stats['settlement_mail_accounts']['lt10'] += 1
+                elif repl_age <= 30: report_stats['settlement_mail_accounts']['gt10'] += 1
+                elif repl_age <= 60: report_stats['settlement_mail_accounts']['gt30'] += 1
+                else: report_stats['settlement_mail_accounts']['gt60'] += 1
             elif c.invoice_sent_osg:
                 report_stats['pending_settlement_osg']['total'] += 1
                 report_stats['grand_total_replacement'] += 1
@@ -798,9 +810,10 @@ def dashboard():
                         osg_age = max(0, (now - inv_gen_dt).days)
                     else:
                         osg_age = max(0, repl_age)
-                if osg_age <= 5: report_stats['pending_settlement_osg']['lt5'] += 1
-                elif osg_age <= 10: report_stats['pending_settlement_osg']['gt5'] += 1
-                else: report_stats['pending_settlement_osg']['gt10'] += 1
+                if osg_age <= 10: report_stats['pending_settlement_osg']['lt10'] += 1
+                elif osg_age <= 30: report_stats['pending_settlement_osg']['gt10'] += 1
+                elif osg_age <= 60: report_stats['pending_settlement_osg']['gt30'] += 1
+                else: report_stats['pending_settlement_osg']['gt60'] += 1
             elif c.invoice_generated:
                 report_stats['gst_invoice']['total'] += 1
                 report_stats['grand_total_replacement'] += 1
@@ -816,19 +829,22 @@ def dashboard():
                     else:
                         gst_age = max(0, repl_age)
 
-                if gst_age <= 5: report_stats['gst_invoice']['lt5'] += 1
-                elif gst_age <= 10: report_stats['gst_invoice']['gt5'] += 1
-                else: report_stats['gst_invoice']['gt10'] += 1
+                if gst_age <= 10: report_stats['gst_invoice']['lt10'] += 1
+                elif gst_age <= 30: report_stats['gst_invoice']['gt10'] += 1
+                elif gst_age <= 60: report_stats['gst_invoice']['gt30'] += 1
+                else: report_stats['gst_invoice']['gt60'] += 1
             else:
                 # mail_sent_to_store step OR replacement approved with no checkboxes yet
                 report_stats['replacement_mail']['total'] += 1
                 report_stats['grand_total_replacement'] += 1
-                if repl_age <= 5:
-                    report_stats['replacement_mail']['lt5'] += 1
-                elif repl_age <= 10:
-                    report_stats['replacement_mail']['gt5'] += 1
-                else:
+                if repl_age <= 10:
+                    report_stats['replacement_mail']['lt10'] += 1
+                elif repl_age <= 30:
                     report_stats['replacement_mail']['gt10'] += 1
+                elif repl_age <= 60:
+                    report_stats['replacement_mail']['gt30'] += 1
+                else:
+                    report_stats['replacement_mail']['gt60'] += 1
 
     return render_template('dashboard.html', claims=claims, total=total, pending=pending, completed=completed, avg_tat=avg_tat, report_stats=report_stats)
 
@@ -853,10 +869,10 @@ def download_report():
     now = get_ist_now().replace(tzinfo=None)
 
     report_stats = {
-        'pending': {'lt5': 0, 'gt5': 0, 'gt10': 0, 'total': 0},
+        'pending': {'lt10': 0, 'gt10': 0, 'gt30': 0, 'gt60': 0, 'total': 0},
         'completed': 0,
         'rejected': 0,
-        'replacement_mail': {'lt5': 0, 'gt5': 0, 'gt10': 0, 'total': 0},
+        'replacement_mail': {'lt10': 0, 'gt10': 0, 'gt30': 0, 'gt60': 0, 'total': 0},
         'gst_invoice': 0,
         'pending_settlement_osg': 0,
         'settlement_mail_accounts': 0,
@@ -868,18 +884,7 @@ def download_report():
 
     for c in claims:
         age = (now - c.created_at.replace(tzinfo=None)).days if c.created_at else 0
-        settled_date_raw = c.claim_settled_date
-        repl_age = age
-        if settled_date_raw and str(settled_date_raw).strip() not in ('', 'nan', 'None'):
-            try:
-                settled_dt = datetime.datetime.strptime(str(settled_date_raw).strip()[:10], '%Y-%m-%d')
-                repl_age = (now - settled_dt).days
-            except Exception:
-                try:
-                    settled_dt = datetime.datetime.strptime(str(settled_date_raw).strip()[:10], '%d-%m-%Y')
-                    repl_age = (now - settled_dt).days
-                except Exception:
-                    repl_age = age
+        repl_age = _calc_repl_age(c, now, age)
 
         status = (c.status or "").strip().lower()
         is_replacement_claim = "replacement" in status
@@ -897,15 +902,17 @@ def download_report():
         else:
             report_stats['pending']['total'] += 1
             report_stats['grand_total_status'] += 1
-            if age <= 5:
-                report_stats['pending']['lt5'] += 1
-            elif age <= 10:
-                report_stats['pending']['gt5'] += 1
-            else:
+            if age <= 10:
+                report_stats['pending']['lt10'] += 1
+            elif age <= 30:
                 report_stats['pending']['gt10'] += 1
+            elif age <= 60:
+                report_stats['pending']['gt30'] += 1
+            else:
+                report_stats['pending']['gt60'] += 1
 
-        # Exclude cancelled/rejected even if mail_sent_to_store=True (old workflow flag not cleared)
-        if (is_replacement_claim or c.mail_sent_to_store) and status not in ('cancelled', 'rejected'):
+        # Exclude non-replacement resolved/cancelled/rejected claims even if legacy mail_sent_to_store=True
+        if (is_replacement_claim or c.mail_sent_to_store) and status not in NON_REPLACEMENT_STATUSES:
             if c.settled_with_accounts:
                 report_stats['settled_accounts'] += 1
                 report_stats['grand_total_replacement'] += 1
@@ -921,12 +928,14 @@ def download_report():
             else:
                 report_stats['replacement_mail']['total'] += 1
                 report_stats['grand_total_replacement'] += 1
-                if repl_age <= 5:
-                    report_stats['replacement_mail']['lt5'] += 1
-                elif repl_age <= 10:
-                    report_stats['replacement_mail']['gt5'] += 1
-                else:
+                if repl_age <= 10:
+                    report_stats['replacement_mail']['lt10'] += 1
+                elif repl_age <= 30:
                     report_stats['replacement_mail']['gt10'] += 1
+                elif repl_age <= 60:
+                    report_stats['replacement_mail']['gt30'] += 1
+                else:
+                    report_stats['replacement_mail']['gt60'] += 1
 
     # ── Build Excel in memory ──
     output = io.BytesIO()
@@ -943,80 +952,85 @@ def download_report():
         defaults.update(props)
         return workbook.add_format(defaults)
 
-    fmt_title   = fmt({'bold': True, 'font_size': 13, 'bg_color': '#FFFF00'})                     # yellow header
-    fmt_blue    = fmt({'bold': True, 'bg_color': '#9BC2E6'})                                       # light-blue header cells
-    fmt_green   = fmt({'bold': True, 'bg_color': '#C6E0B4'})                                       # green <5
-    fmt_orange  = fmt({'bold': True, 'bg_color': '#FFC000'})                                       # dark-orange >5
-    fmt_red     = fmt({'bold': True, 'bg_color': '#FF0000', 'font_color': '#FFFFFF'})              # red >10
-    fmt_peach   = fmt({'bg_color': '#F8CBAD'})                                                     # peach pending settlement
-    fmt_normal  = fmt({})                                                                           # plain cell
-    fmt_bold    = fmt({'bold': True})                                                               # bold plain
-    fmt_blue_bg = fmt({'bold': True, 'bg_color': '#9BC2E6'})                                       # grand total rows
+    fmt_title       = fmt({'bold': True, 'font_size': 13, 'bg_color': '#FFFF00'})                     # yellow header
+    fmt_blue        = fmt({'bold': True, 'bg_color': '#9BC2E6'})                                       # light-blue header cells
+    fmt_green       = fmt({'bold': True, 'bg_color': '#C6E0B4'})                                       # green <10
+    fmt_orange      = fmt({'bold': True, 'bg_color': '#FFC000'})                                       # amber >10
+    fmt_deep_orange = fmt({'bold': True, 'bg_color': '#FF7B00'})                                       # orange >30
+    fmt_red         = fmt({'bold': True, 'bg_color': '#FF0000', 'font_color': '#FFFFFF'})              # red >60
+    fmt_peach       = fmt({'bg_color': '#F8CBAD'})                                                     # peach pending settlement
+    fmt_normal      = fmt({})                                                                           # plain cell
+    fmt_bold        = fmt({'bold': True})                                                               # bold plain
+    fmt_blue_bg     = fmt({'bold': True, 'bg_color': '#9BC2E6'})                                       # grand total rows
 
     # ── Column widths ──
     ws.set_column(0, 0, 22)   # STATUS
-    ws.set_column(1, 3, 8)    # <5 >5 >10
-    ws.set_column(4, 4, 10)   # TOTAL
-    ws.set_column(5, 5, 36)   # REPLACEMENT label
-    ws.set_column(6, 8, 8)    # <5 >5 >10
-    ws.set_column(9, 9, 10)   # TOTAL
+    ws.set_column(1, 4, 8)    # <10 >10 >30 >60
+    ws.set_column(5, 5, 10)   # TOTAL
+    ws.set_column(6, 6, 36)   # REPLACEMENT label
+    ws.set_column(7, 10, 8)   # <10 >10 >30 >60
+    ws.set_column(11, 11, 10) # TOTAL
     ws.set_row(0, 22)          # title row height
     for r in range(1, 10):
         ws.set_row(r, 18)
 
-    # ── Row 0: Title (A1:J1) ──
-    ws.merge_range('A1:J1', f'OSG CUSTOMER COMPLAINT REPORT {report_stats["report_date"]}', fmt_title)
+    # ── Row 0: Title (A1:L1) ──
+    ws.merge_range('A1:L1', f'OSG CUSTOMER COMPLAINT REPORT {report_stats["report_date"]}', fmt_title)
 
     # ── Row 1: Column group headers ──
     ws.merge_range('A2:A3', 'STATUS',      fmt_blue)
-    ws.merge_range('B2:E2', 'COUNT',       fmt_blue)
-    ws.merge_range('F2:F3', 'REPLACEMENT', fmt_blue)
-    ws.merge_range('G2:J2', 'COUNT',       fmt_blue)
+    ws.merge_range('B2:F2', 'COUNT',       fmt_blue)
+    ws.merge_range('G2:G3', 'REPLACEMENT', fmt_blue)
+    ws.merge_range('H2:L2', 'COUNT',       fmt_blue)
 
-    # ── Row 2: Sub-headers <5 >5 >10 TOTAL ──
-    ws.write('B3', '<5',    fmt_green)
-    ws.write('C3', '>5',    fmt_orange)
-    ws.write('D3', '>10',   fmt_red)
-    ws.write('E3', 'TOTAL', fmt_blue)
-    ws.write('G3', '<5',    fmt_green)
-    ws.write('H3', '>5',    fmt_orange)
-    ws.write('I3', '>10',   fmt_red)
-    ws.write('J3', 'TOTAL', fmt_blue)
+    # ── Row 2: Sub-headers <10 >10 >30 >60 TOTAL ──
+    ws.write('B3', '<10',   fmt_green)
+    ws.write('C3', '>10',   fmt_orange)
+    ws.write('D3', '>30',   fmt_deep_orange)
+    ws.write('E3', '>60',   fmt_red)
+    ws.write('F3', 'TOTAL', fmt_blue)
+    ws.write('H3', '<10',   fmt_green)
+    ws.write('I3', '>10',   fmt_orange)
+    ws.write('J3', '>30',   fmt_deep_orange)
+    ws.write('K3', '>60',   fmt_red)
+    ws.write('L3', 'TOTAL', fmt_blue)
 
     # ── Data rows (rows 3-6, i.e. Excel rows 4-7) ──
     # PENDING row
     ws.write('A4', 'PENDING',                                     fmt_bold)
-    ws.write('B4', report_stats['pending']['lt5'],                 fmt_normal)
-    ws.write('C4', report_stats['pending']['gt5'],                 fmt_normal)
-    ws.write('D4', report_stats['pending']['gt10'],                fmt_normal)
-    ws.write('E4', report_stats['pending']['total'],               fmt_bold)
-    ws.write('F4', 'REPLACEMENT MAIL SENT TO STORE',              fmt_normal)
-    ws.write('G4', report_stats['replacement_mail']['lt5'],        fmt_normal)
-    ws.write('H4', report_stats['replacement_mail']['gt5'],        fmt_normal)
-    ws.write('I4', report_stats['replacement_mail']['gt10'],       fmt_normal)
-    ws.write('J4', report_stats['replacement_mail']['total'],      fmt_bold)
+    ws.write('B4', report_stats['pending']['lt10'],               fmt_normal)
+    ws.write('C4', report_stats['pending']['gt10'],               fmt_normal)
+    ws.write('D4', report_stats['pending']['gt30'],               fmt_normal)
+    ws.write('E4', report_stats['pending']['gt60'],               fmt_normal)
+    ws.write('F4', report_stats['pending']['total'],              fmt_bold)
+    ws.write('G4', 'REPLACEMENT MAIL SENT TO STORE',              fmt_normal)
+    ws.write('H4', report_stats['replacement_mail']['lt10'],      fmt_normal)
+    ws.write('I4', report_stats['replacement_mail']['gt10'],      fmt_normal)
+    ws.write('J4', report_stats['replacement_mail']['gt30'],      fmt_normal)
+    ws.write('K4', report_stats['replacement_mail']['gt60'],      fmt_normal)
+    ws.write('L4', report_stats['replacement_mail']['total'],     fmt_bold)
 
     # COMPLETED row
     ws.write('A5', 'COMPLETED',                                    fmt_bold)
-    ws.merge_range('B5:E5', report_stats['completed'],             fmt_normal)
-    ws.write('F5', 'GST INVOICE BILLED',                          fmt_normal)
-    ws.merge_range('G5:J5', report_stats['gst_invoice'],           fmt_normal)
+    ws.merge_range('B5:F5', report_stats['completed'],             fmt_normal)
+    ws.write('G5', 'GST INVOICE BILLED',                           fmt_normal)
+    ws.merge_range('H5:L5', report_stats['gst_invoice'],           fmt_normal)
 
-    # REJECTED rows (merged A:E across 3 rows)
-    ws.merge_range('A6:A8', 'REJECTED',                           fmt_bold)
-    ws.merge_range('B6:E8', report_stats['rejected'],             fmt_normal)
-    ws.write('F6', 'PENDING SETTLEMENT FROM OSG',                 fmt_peach)
-    ws.merge_range('G6:J6', report_stats['pending_settlement_osg'], fmt_normal)
-    ws.write('F7', 'SETTLEMENT MAIL SENT TO myG ACCOUNTS',        fmt_normal)
-    ws.merge_range('G7:J7', report_stats['settlement_mail_accounts'], fmt_normal)
-    ws.write('F8', 'SETTLED WITH ACCOUNTS',                       fmt_normal)
-    ws.merge_range('G8:J8', report_stats['settled_accounts'],     fmt_normal)
+    # REJECTED rows (merged A:F across 3 rows)
+    ws.merge_range('A6:A8', 'REJECTED',                            fmt_bold)
+    ws.merge_range('B6:F8', report_stats['rejected'],              fmt_normal)
+    ws.write('G6', 'PENDING SETTLEMENT FROM OSG',                  fmt_peach)
+    ws.merge_range('H6:L6', report_stats['pending_settlement_osg'], fmt_normal)
+    ws.write('G7', 'SETTLEMENT MAIL SENT TO myG ACCOUNTS',         fmt_normal)
+    ws.merge_range('H7:L7', report_stats['settlement_mail_accounts'], fmt_normal)
+    ws.write('G8', 'SETTLED WITH ACCOUNTS',                        fmt_normal)
+    ws.merge_range('H8:L8', report_stats['settled_accounts'],      fmt_normal)
 
     # GRAND TOTAL row
-    ws.write('A9', 'GRAND TOTAL',                                 fmt_blue_bg)
-    ws.merge_range('B9:E9', report_stats['grand_total_status'],   fmt_blue_bg)
-    ws.write('F9', 'GRAND TOTAL',                                 fmt_blue_bg)
-    ws.merge_range('G9:J9', report_stats['grand_total_replacement'], fmt_blue_bg)
+    ws.write('A9', 'GRAND TOTAL',                                  fmt_blue_bg)
+    ws.merge_range('B9:F9', report_stats['grand_total_status'],    fmt_blue_bg)
+    ws.write('G9', 'GRAND TOTAL',                                  fmt_blue_bg)
+    ws.merge_range('H9:L9', report_stats['grand_total_replacement'], fmt_blue_bg)
 
     workbook.close()
     output.seek(0)
@@ -1887,6 +1901,14 @@ def update_claim(id):
         payload["Invoice Sent To Onsitego (Yes/No)"] = ""
         payload["Settlement Mail to Accounts(Yes/No)"] = ""
         payload["Settled With Accounts (Yes/No)"] = ""
+        # Also clear legacy Replacement columns so stale flags don't leak into replacement reports
+        payload["Replacement: Confirmation Pending"] = ""
+        payload["Replacement: OSG Approval"] = ""
+        payload["Replacement: Mail to Store"] = ""
+        payload["Replacement: Invoice Generated"] = ""
+        payload["Replacement: Invoice Sent to OSG"] = ""
+        payload["Replacement: Settlement Mail to Accounts"] = ""
+        payload["Replacement: Settled with Accounts"] = ""
     
     # If status is 'Replacement Approved', clear Repair Workflow data
     if "replacement" in status_lower and "approved" in status_lower:
@@ -2100,7 +2122,7 @@ def debug_gst_claims():
         for c in claims:
             if c.invoice_generated:
                 status = (c.status or '').strip().lower()
-                if ('replacement' in status or c.mail_sent_to_store) and status not in ('cancelled', 'rejected'):
+                if ('replacement' in status or c.mail_sent_to_store) and status not in NON_REPLACEMENT_STATUSES:
                     if not c.invoice_sent_osg and not c.settlement_mail_accounts and not c.settled_with_accounts:
                         age = (now - c.created_at.replace(tzinfo=None)).days if c.created_at else 0
                         gst_claims.append({
@@ -2145,13 +2167,13 @@ def claim_status():
     avg_tat = round(sum(tat_values) / len(tat_values)) if tat_values else 0
 
     report_stats = {
-        'pending': {'lt5': 0, 'gt5': 0, 'gt10': 0, 'total': 0},
+        'pending': {'lt10': 0, 'gt10': 0, 'gt30': 0, 'gt60': 0, 'total': 0},
         'completed': 0,
         'rejected': 0,
-        'replacement_mail': {'lt5': 0, 'gt5': 0, 'gt10': 0, 'total': 0},
-        'gst_invoice': {'lt5': 0, 'gt5': 0, 'gt10': 0, 'total': 0},
-        'pending_settlement_osg': {'lt5': 0, 'gt5': 0, 'gt10': 0, 'total': 0},
-        'settlement_mail_accounts': {'lt5': 0, 'gt5': 0, 'gt10': 0, 'total': 0},
+        'replacement_mail': {'lt10': 0, 'gt10': 0, 'gt30': 0, 'gt60': 0, 'total': 0},
+        'gst_invoice': {'lt10': 0, 'gt10': 0, 'gt30': 0, 'gt60': 0, 'total': 0},
+        'pending_settlement_osg': {'lt10': 0, 'gt10': 0, 'gt30': 0, 'gt60': 0, 'total': 0},
+        'settlement_mail_accounts': {'lt10': 0, 'gt10': 0, 'gt30': 0, 'gt60': 0, 'total': 0},
         'settled_accounts': 0,
         'grand_total_status': 0,
         'grand_total_replacement': 0,
@@ -2160,18 +2182,7 @@ def claim_status():
 
     for c in claims:
         age = (now - c.created_at.replace(tzinfo=None)).days if c.created_at else 0
-        settled_date_raw = c.claim_settled_date
-        repl_age = age
-        if settled_date_raw and str(settled_date_raw).strip() not in ('', 'nan', 'None'):
-            try:
-                settled_dt = datetime.datetime.strptime(str(settled_date_raw).strip()[:10], '%Y-%m-%d')
-                repl_age = (now - settled_dt).days
-            except Exception:
-                try:
-                    settled_dt = datetime.datetime.strptime(str(settled_date_raw).strip()[:10], '%d-%m-%Y')
-                    repl_age = (now - settled_dt).days
-                except Exception:
-                    repl_age = age
+        repl_age = _calc_repl_age(c, now, age)
 
         status = (c.status or "").strip().lower()
 
@@ -2185,29 +2196,33 @@ def claim_status():
         else:
             report_stats['pending']['total'] += 1
             report_stats['grand_total_status'] += 1
-            if age <= 5:
-                report_stats['pending']['lt5'] += 1
-            elif age <= 10:
-                report_stats['pending']['gt5'] += 1
-            else:
+            if age <= 10:
+                report_stats['pending']['lt10'] += 1
+            elif age <= 30:
                 report_stats['pending']['gt10'] += 1
+            elif age <= 60:
+                report_stats['pending']['gt30'] += 1
+            else:
+                report_stats['pending']['gt60'] += 1
 
-        if ("replacement" in status or c.mail_sent_to_store) and status not in ('cancelled', 'rejected'):
+        if ("replacement" in status or c.mail_sent_to_store) and status not in NON_REPLACEMENT_STATUSES:
             if c.settled_with_accounts:
                 report_stats['settled_accounts'] += 1
                 report_stats['grand_total_replacement'] += 1
             elif c.settlement_mail_accounts:
                 report_stats['settlement_mail_accounts']['total'] += 1
                 report_stats['grand_total_replacement'] += 1
-                if repl_age <= 5: report_stats['settlement_mail_accounts']['lt5'] += 1
-                elif repl_age <= 10: report_stats['settlement_mail_accounts']['gt5'] += 1
-                else: report_stats['settlement_mail_accounts']['gt10'] += 1
+                if repl_age <= 10: report_stats['settlement_mail_accounts']['lt10'] += 1
+                elif repl_age <= 30: report_stats['settlement_mail_accounts']['gt10'] += 1
+                elif repl_age <= 60: report_stats['settlement_mail_accounts']['gt30'] += 1
+                else: report_stats['settlement_mail_accounts']['gt60'] += 1
             elif c.invoice_sent_osg:
                 report_stats['pending_settlement_osg']['total'] += 1
                 report_stats['grand_total_replacement'] += 1
-                if repl_age <= 5: report_stats['pending_settlement_osg']['lt5'] += 1
-                elif repl_age <= 10: report_stats['pending_settlement_osg']['gt5'] += 1
-                else: report_stats['pending_settlement_osg']['gt10'] += 1
+                if repl_age <= 10: report_stats['pending_settlement_osg']['lt10'] += 1
+                elif repl_age <= 30: report_stats['pending_settlement_osg']['gt10'] += 1
+                elif repl_age <= 60: report_stats['pending_settlement_osg']['gt30'] += 1
+                else: report_stats['pending_settlement_osg']['gt60'] += 1
             elif c.invoice_generated:
                 report_stats['gst_invoice']['total'] += 1
                 report_stats['grand_total_replacement'] += 1
@@ -2241,18 +2256,21 @@ def claim_status():
                     else:
                         gst_age = max(0, repl_age)
 
-                if gst_age <= 5: report_stats['gst_invoice']['lt5'] += 1
-                elif gst_age <= 10: report_stats['gst_invoice']['gt5'] += 1
-                else: report_stats['gst_invoice']['gt10'] += 1
+                if gst_age <= 10: report_stats['gst_invoice']['lt10'] += 1
+                elif gst_age <= 30: report_stats['gst_invoice']['gt10'] += 1
+                elif gst_age <= 60: report_stats['gst_invoice']['gt30'] += 1
+                else: report_stats['gst_invoice']['gt60'] += 1
             else:
                 report_stats['replacement_mail']['total'] += 1
                 report_stats['grand_total_replacement'] += 1
-                if repl_age <= 5:
-                    report_stats['replacement_mail']['lt5'] += 1
-                elif repl_age <= 10:
-                    report_stats['replacement_mail']['gt5'] += 1
-                else:
+                if repl_age <= 10:
+                    report_stats['replacement_mail']['lt10'] += 1
+                elif repl_age <= 30:
                     report_stats['replacement_mail']['gt10'] += 1
+                elif repl_age <= 60:
+                    report_stats['replacement_mail']['gt30'] += 1
+                else:
+                    report_stats['replacement_mail']['gt60'] += 1
 
     return render_template('claim_status.html', report_stats=report_stats,
                            total=total, pending=pending, completed=completed, avg_tat=avg_tat)
