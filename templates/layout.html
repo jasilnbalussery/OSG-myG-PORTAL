@@ -73,6 +73,10 @@
                     style="margin-top:.5rem; border-top:1px solid rgba(99,102,241,.12); padding-top:.9rem;">
                     <i class="ri-database-2-line"></i> DB Manager
                 </a>
+                <a href="{{ url_for('notify_spare_parts_page') }}"
+                    class="nav-item {% if request.endpoint == 'notify_spare_parts_page' %}active{% endif %}">
+                    <i class="ri-notification-3-line"></i> Notify Spare Parts
+                </a>
                 {% endif %}
             </nav>
 

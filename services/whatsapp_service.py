@@ -195,7 +195,6 @@ def send_whatsapp_message(mobile: str, template_name: str, params: list) -> dict
         }
 
         headers = {
-            "Authorization": f"Bearer {API_KEY}",
             "x-api-key": API_KEY,
             "Content-Type": "application/json"
         }

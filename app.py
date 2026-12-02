@@ -593,6 +593,42 @@ class ClaimWrapper:
 
     @property
     def assigned_staff(self): return self.data.get("Assigned Staff")
+
+    @property
+    def spare_part_notified(self):
+        return (
+            self._bool("Spare Part Notified")
+            or self._bool("spare_part_notified")
+            or "sent 'spare parts pending' whatsapp notification" in str(self.follow_up_notes or "").lower()
+        )
+
+    @property
+    def spare_part_notified_at(self):
+        val = self.data.get("Spare Part Notified At") or self.data.get("spare_part_notified_at")
+        if val and str(val).strip() not in ("", "nan", "None"):
+            return str(val).strip()
+        notes = str(self.follow_up_notes or "")
+        matches = re.findall(r"\[([^\]]+)\]\s*(?:Auto-)?[Ss]ent\s+'Spare Parts Pending'", notes)
+        return matches[-1] if matches else ""
+
+    @property
+    def spare_part_notified_mode(self):
+        val = self.data.get("Spare Part Notified Mode") or self.data.get("spare_part_notified_mode")
+        if val and str(val).strip() not in ("", "nan", "None"):
+            return str(val).strip()
+        notes = str(self.follow_up_notes or "").lower()
+        if "auto-sent 'spare parts pending'" in notes:
+            return "Auto"
+        if "sent 'spare parts pending' whatsapp notification" in notes:
+            return "Manual"
+        return ""
+
+    @property
+    def spare_part_notified_eta(self):
+        val = self.data.get("Spare Part Notified ETA") or self.data.get("spare_part_notified_eta")
+        if val and str(val).strip() not in ("", "nan", "None"):
+            return str(val).strip()
+        return ""
     
     @property
     def tat(self):
@@ -1987,14 +2023,52 @@ def sheet_webhook_update():
         data = request.json
         if not data or not data.get("Claim ID"):
             return jsonify({"success": False, "message": "Missing Claim ID"}), 400
-        
+
+        claim_id = str(data.get("Claim ID")).strip()
+
+        # Capture previous ONSITEGO - STATUS before upsert to detect ETA <date> updates
+        incoming_onsitego = ""
+        for k, v in data.items():
+            if "onsitego" in str(k).lower() and "status" in str(k).lower():
+                val = str(v or "").strip()
+                if val.lower() not in ("nan", "none", "nat"):
+                    incoming_onsitego = val
+                break
+
+        old_onsitego = ""
+        existed_in_db = False
+        if incoming_onsitego and PG_AVAILABLE:
+            try:
+                from services.pg_sync import _get_connection
+                conn = _get_connection()
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT onsitego_status FROM claims WHERE claim_id = %s", (claim_id,))
+                        r = cur.fetchone()
+                        if r is not None:
+                            existed_in_db = True
+                            old_onsitego = str(r[0] or "").strip()
+                finally:
+                    conn.close()
+            except Exception as lookup_err:
+                logging.warning(f"[WEBHOOK_ETA] Could not read previous onsitego_status for {claim_id}: {lookup_err}")
+
         # Sync the updated data from sheet into database
         sync_to_database_dict(data, background=False)
-        
+
         # Invalidate Cache so next fetch gets fresh data
         global CLAIMS_CACHE
         CLAIMS_CACHE['last_updated'] = 0
-        
+
+        # Auto-notify on WhatsApp when ONSITEGO - STATUS newly updates to an ETA with a date
+        if (
+            existed_in_db
+            and incoming_onsitego
+            and incoming_onsitego.lower() != old_onsitego.lower()
+            and _is_eta_with_date(incoming_onsitego)
+        ):
+            _maybe_auto_notify_spare_part(claim_id, incoming_onsitego)
+
         return jsonify({"success": True})
     except Exception as e:
         print(f"Webhook update error: {e}")
@@ -2028,51 +2102,588 @@ def sync_to_database_dict(payload, background=True):
     else:
         _sync()
 
-@app.route('/api/notify-spare-parts/<string:id>', methods=['POST'])
-@login_required
-def notify_spare_parts(id):
+# ─────────────────────────────────────────────────────────────────
+# SPARE PARTS ETA AUTO-NOTIFICATION ENGINE & MANAGEMENT ROUTES
+# ─────────────────────────────────────────────────────────────────
+ETA_WITH_DATE_RE = re.compile(
+    r'\beta\b\s*[:\-–]?\s*('
+    r'\d{1,2}[./\-]\d{1,2}[./\-]\d{2,4}'
+    r'|\d{4}[./\-]\d{1,2}[./\-]\d{1,2}'
+    r'|\d{1,2}\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?(?:\s*\d{2,4})?'
+    r')',
+    re.IGNORECASE,
+)
+
+SPARE_PART_TERMINAL_STATUSES = {
+    "repair completed", "replacement approved", "replacement closed",
+    "replacement completed", "rejected", "closed", "settled",
+    "cancelled", "no issue/oncall resolution", "no issue", "oncall resolution",
+}
+
+# Only show ETA-with-date notifications from this date onward on the Notify Spare Parts page
+# (older pre-cutoff notified claims remain dedup-locked in backend so they are never re-sent).
+SPARE_PART_PORTAL_START_DATE = datetime.date(2026, 12, 2)
+
+_SPARE_PART_SEND_LOCK = threading.Lock()
+_SPARE_PART_TABLES_READY = False
+
+
+def _parse_spare_notified_date(ts_str: str):
+    """Parse DD-MM-YYYY or YYYY-MM-DD date from spare_part_notified_at timestamp string."""
+    if not ts_str:
+        return None
+    s = str(ts_str).strip()[:10]
+    for fmt in ('%d-%m-%Y', '%Y-%m-%d', '%d/%m/%Y'):
+        try:
+            return datetime.datetime.strptime(s, fmt).date()
+        except (ValueError, TypeError):
+            continue
+    return None
+
+
+def _is_eta_with_date(onsitego_status: str) -> bool:
+    """Return True if ONSITEGO - STATUS has ETA followed by a date (e.g. 'ETA 28.11.26', 'ETA 02.12.26')."""
+    if not onsitego_status:
+        return False
+    return bool(ETA_WITH_DATE_RE.search(str(onsitego_status).strip()))
+
+
+def _is_eta_pending(onsitego_status: str) -> bool:
+    """Return True if ONSITEGO - STATUS mentions ETA without a date (e.g. 'ETA Pending')."""
+    if not onsitego_status:
+        return False
+    s = str(onsitego_status).strip()
+    return bool(re.search(r'\beta\b', s, re.IGNORECASE)) and not _is_eta_with_date(s)
+
+
+def _extract_eta_date_str(onsitego_status: str) -> str:
+    if not onsitego_status:
+        return ""
+    m = ETA_WITH_DATE_RE.search(str(onsitego_status).strip())
+    return m.group(1).strip() if m else ""
+
+
+def _ensure_spare_part_tables(conn):
+    global _SPARE_PART_TABLES_READY
+    if _SPARE_PART_TABLES_READY:
+        return
+    with conn.cursor() as cur:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT,
+                updated_at TIMESTAMPTZ DEFAULT NOW()
+            );
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS spare_part_auto_locks (
+                claim_id TEXT PRIMARY KEY,
+                eta_status TEXT,
+                locked_at TIMESTAMPTZ DEFAULT NOW()
+            );
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS spare_part_notification_logs (
+                id SERIAL PRIMARY KEY,
+                claim_id TEXT NOT NULL,
+                customer_name TEXT,
+                mobile_number TEXT,
+                model TEXT,
+                eta_status TEXT,
+                trigger_mode TEXT,
+                delivery_status TEXT,
+                details TEXT,
+                created_at TIMESTAMPTZ DEFAULT NOW()
+            );
+        """)
+    conn.commit()
+    _SPARE_PART_TABLES_READY = True
+
+
+def get_auto_notify_spare_parts() -> bool:
+    """Read persisted Auto-Notify Spare Parts setting (defaults to True)."""
+    if not PG_AVAILABLE:
+        return True
     try:
-        from services.whatsapp_service import send_whatsapp_message
-        all_claims = fetch_claims_from_db()
-        existing_claim = next((c for c in all_claims if str(c.claim_id) == str(id)), None)
-        
+        from services.pg_sync import _get_connection
+        conn = _get_connection()
+        try:
+            _ensure_spare_part_tables(conn)
+            with conn.cursor() as cur:
+                cur.execute("SELECT value FROM app_settings WHERE key = 'auto_notify_spare_parts_eta';")
+                row = cur.fetchone()
+                if row is None:
+                    return True
+                return str(row[0]).strip().lower() in ("true", "1", "yes", "on")
+        finally:
+            conn.close()
+    except Exception as e:
+        logging.warning(f"[SPARE_AUTO] Failed reading auto-notify setting: {e}")
+        return True
+
+
+def set_auto_notify_spare_parts(enabled: bool) -> bool:
+    """Persist Auto-Notify Spare Parts ON/OFF setting in PostgreSQL."""
+    if not PG_AVAILABLE:
+        return enabled
+    from services.pg_sync import _get_connection
+    conn = _get_connection()
+    try:
+        _ensure_spare_part_tables(conn)
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES ('auto_notify_spare_parts_eta', %s, NOW())
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();
+            """, ("true" if enabled else "false",))
+        conn.commit()
+    finally:
+        conn.close()
+    return enabled
+
+
+def _log_spare_part_event(claim_id, customer_name, mobile, model, eta_status, trigger_mode, delivery_status, details):
+    if not PG_AVAILABLE:
+        return
+    try:
+        from services.pg_sync import _get_connection
+        conn = _get_connection()
+        try:
+            _ensure_spare_part_tables(conn)
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO spare_part_notification_logs
+                        (claim_id, customer_name, mobile_number, model, eta_status, trigger_mode, delivery_status, details)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
+                """, (
+                    str(claim_id), str(customer_name or ""), str(mobile or ""),
+                    str(model or ""), str(eta_status or ""), str(trigger_mode),
+                    str(delivery_status), str(details or "")[:500]
+                ))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        logging.warning(f"[SPARE_LOG] Failed to write notification log: {e}")
+
+
+def _record_spare_part_lock(claim_id, eta_status):
+    """Record claim_id in spare_part_auto_locks so auto-notify will never re-send this claim."""
+    if not PG_AVAILABLE:
+        return True
+    try:
+        from services.pg_sync import _get_connection
+        conn = _get_connection()
+        try:
+            _ensure_spare_part_tables(conn)
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO spare_part_auto_locks (claim_id, eta_status)
+                    VALUES (%s, %s)
+                    ON CONFLICT (claim_id) DO NOTHING
+                    RETURNING claim_id;
+                """, (str(claim_id), str(eta_status or "")))
+                inserted = cur.fetchone() is not None
+            conn.commit()
+            return inserted
+        finally:
+            conn.close()
+    except Exception as e:
+        logging.warning(f"[SPARE_LOCK] Failed to acquire auto-lock for {claim_id}: {e}")
+        return False
+
+
+def _update_sheet_spare_part_status(claim_id: str, existing_claim, status_value: str = "PART PENDING (MSG1)") -> dict:
+    """Update Google Sheet Column L ('STATUS') to 'PART PENDING (MSG1)' after spare-part WhatsApp send."""
+    web_app_url = os.environ.get("WEB_APP_URL")
+    if not web_app_url:
+        logging.warning(f"[SHEET_SPARE_STATUS] WEB_APP_URL not set — skipped for {claim_id}.")
+        return {"updated": False, "detail": "WEB_APP_URL not configured"}
+
+    # Skip pre-cutoff legacy backend claims not tracked in the active sheet
+    claim_registered_date = existing_claim.created_at if existing_claim else None
+    if claim_registered_date and claim_registered_date.replace(tzinfo=None) < WHATSAPP_CUTOFF_DATE:
+        logging.info(f"[SHEET_SPARE_STATUS] Skipping pre-cutoff claim {claim_id}.")
+        return {"updated": False, "detail": "Pre-cutoff claim skipped"}
+
+    # Never overwrite terminal/closed claims back to PART PENDING (MSG1)
+    status_lower = str(existing_claim.status or "").strip().lower() if existing_claim else ""
+    if status_lower in SPARE_PART_TERMINAL_STATUSES:
+        logging.info(f"[SHEET_SPARE_STATUS] Skipping terminal claim {claim_id} ({existing_claim.status}).")
+        return {"updated": False, "detail": f"Skipped terminal status ({existing_claim.status})"}
+
+    existing_sr_no = (existing_claim.sr_no or "").strip() if existing_claim else ""
+    sheet_payload = {
+        "Claim ID": str(claim_id).strip(),
+        "STATUS": status_value,
+    }
+    if existing_sr_no:
+        if existing_sr_no.startswith("CLM-"):
+            sheet_payload["_legacy_sr_lookup"] = existing_sr_no
+        else:
+            sheet_payload["SR No"] = existing_sr_no
+
+    try:
+        logging.info(f"[SHEET_SPARE_STATUS] Posting STATUS='{status_value}' to Google Sheet for {claim_id}")
+        resp = requests.post(web_app_url, json=sheet_payload, timeout=15)
+        logging.info(f"[SHEET_SPARE_STATUS] Response for {claim_id}: {resp.status_code} - {resp.text[:200]}")
+        if resp.status_code in (200, 201, 202):
+            try:
+                body = resp.json()
+                if body.get("status") in ("updated", "created"):
+                    return {"updated": True, "detail": f"Sheet STATUS -> {status_value} (row {body.get('row', '?')})"}
+                if body.get("status") == "error":
+                    return {"updated": False, "detail": f"Sheet script error: {body.get('message', resp.text[:120])}"}
+            except Exception:
+                pass
+            return {"updated": True, "detail": f"Sheet STATUS -> {status_value}"}
+        return {"updated": False, "detail": f"Sheet HTTP {resp.status_code}"}
+    except Exception as err:
+        logging.error(f"[SHEET_SPARE_STATUS] Failed for {claim_id}: {err}")
+        return {"updated": False, "detail": f"Sheet sync error: {err}"}
+
+
+def _send_spare_part_notification(claim_id: str, trigger_source: str = "manual", eta_value: str = "", force: bool = False) -> dict:
+    """
+    Send 'myg_onsitego_part_order_main' WhatsApp notification for a claim.
+    - trigger_source: 'auto' or 'manual'
+    - force: when False, skips claims that were already notified (strictly once per claim)
+    """
+    from services.whatsapp_service import send_whatsapp_message
+
+    with _SPARE_PART_SEND_LOCK:
+        all_claims = fetch_claims_from_db(force_refresh=(trigger_source == "auto"))
+        existing_claim = next((c for c in all_claims if str(c.claim_id) == str(claim_id)), None)
+
         if not existing_claim:
-            return jsonify({'success': False, 'message': 'Claim not found'})
-            
-        mobile = str(existing_claim.mobile_no) if existing_claim.mobile_no else ""
-        c_name = str(existing_claim.customer_name).strip() if existing_claim.customer_name else "Customer"
-        c_model = str(existing_claim.model).strip() if existing_claim.model else "your product"
-        
+            return {'success': False, 'message': 'Claim not found'}
+
+        status_lower = str(existing_claim.status or "").strip().lower()
+        eta_status = (eta_value or existing_claim.onsitego_status or "").strip()
+
+        if trigger_source == "auto":
+            if status_lower in SPARE_PART_TERMINAL_STATUSES or existing_claim.complete:
+                logging.info(f"[SPARE_AUTO] Skipping {claim_id} — terminal/completed status '{existing_claim.status}'.")
+                return {'success': False, 'skipped': True, 'message': 'Claim is already resolved/closed'}
+
+        if not force and existing_claim.spare_part_notified:
+            logging.info(f"[SPARE_NOTIFY] Skipping {claim_id} — already notified.")
+            return {'success': False, 'skipped': True, 'message': 'Customer was already notified for spare parts'}
+
+        mobile = str(existing_claim.mobile_no or "").strip()
+        if '.' in mobile:
+            mobile = mobile.split('.')[0]
+        c_name = str(existing_claim.customer_name or "").strip() or "Customer"
+        c_model = str(existing_claim.model or "").strip() or "your product"
+
+        if not mobile or len(mobile.replace('+', '').replace(' ', '')) < 10:
+            err_msg = f"Invalid/empty mobile number '{mobile}'"
+            _log_spare_part_event(claim_id, c_name, mobile, c_model, eta_status, trigger_source.title(), "failed", err_msg)
+            return {'success': False, 'message': err_msg}
+
+        # For automatic triggers, atomically claim the per-claim DB lock BEFORE calling WhatsApp API
+        # so multi-worker / webhook+poller races can NEVER double-send.
+        if trigger_source == "auto":
+            acquired = _record_spare_part_lock(claim_id, eta_status)
+            if not acquired:
+                logging.info(f"[SPARE_AUTO] Skipping {claim_id} — auto-notify lock already claimed.")
+                return {'success': False, 'skipped': True, 'message': 'Already processed by auto-notify'}
+
         resp = send_whatsapp_message(
             mobile=mobile,
             template_name="myg_onsitego_part_order_main",
             params=[c_name, c_model]
         )
-        
+
         if not resp.get("blocked") and resp.get("status_code") in [200, 201, 202]:
-            timestamp = datetime.datetime.now().strftime('%d-%m-%Y %I:%M %p')
-            note = f"[{timestamp}] Sent 'Spare Parts Pending' WhatsApp notification to customer."
-            
+            ist_now = get_ist_now()
+            timestamp = ist_now.strftime('%d-%m-%Y %I:%M %p')
+            mode_label = "Auto" if trigger_source == "auto" else "Manual"
+            if trigger_source == "auto" and eta_status:
+                note = f"[{timestamp}] Auto-sent 'Spare Parts Pending' WhatsApp notification to customer (ONSITEGO STATUS: {eta_status})."
+            else:
+                note = f"[{timestamp}] Sent 'Spare Parts Pending' WhatsApp notification to customer."
+
             old_history = existing_claim.follow_up_notes or ""
-            # Safety trim: if notes are very large, keep only the most recent 200 lines
             if len(old_history) > 40000:
                 lines = old_history.splitlines()
                 old_history = "\n".join(lines[-200:])
             new_history = f"{old_history}\n{note}" if str(old_history).strip() else note
-            
+
             payload = {
-                "Claim ID": id,
+                "Claim ID": claim_id,
                 "Follow Up - Notes": new_history,
+                "Spare Part Notified": "Yes",
+                "Spare Part Notified At": timestamp,
+                "Spare Part Notified Mode": mode_label,
+                "Spare Part Notified ETA": eta_status,
             }
             if PG_AVAILABLE:
                 from services.pg_sync import upsert_claim_to_postgres
-                upsert_claim_to_postgres(payload)
+                upsert_claim_to_postgres(payload, source="portal")
+                # Ensure manual sends also lock auto-notify so future ETA date shifts never re-send
+                if trigger_source != "auto":
+                    _record_spare_part_lock(claim_id, eta_status)
                 invalidate_cache()
-                
-            return jsonify({'success': True, 'message': 'Notification sent successfully!'})
+
+                # Also record in whatsapp_message_logs for WA Reports visibility
+                try:
+                    wa_resp_body = resp.get('response', {})
+                    wa_msg_id = None
+                    if isinstance(wa_resp_body, dict):
+                        wa_msg_id = (
+                            wa_resp_body.get('messageId')
+                            or wa_resp_body.get('message_id')
+                            or wa_resp_body.get('id')
+                        )
+                        if not wa_msg_id:
+                            msgs = wa_resp_body.get('messages', [])
+                            if msgs and isinstance(msgs, list):
+                                wa_msg_id = msgs[0].get('id')
+                    if not wa_msg_id:
+                        import uuid
+                        wa_msg_id = f"spare_{uuid.uuid4()}"
+                    mobile_e164 = f"91{mobile}" if len(mobile) == 10 else mobile
+                    wa_conn = psycopg2.connect(os.environ.get('DATABASE_URL'))
+                    try:
+                        with wa_conn.cursor() as wa_cur:
+                            wa_cur.execute("""
+                                INSERT INTO whatsapp_message_logs (message_id, mobile_number, status, failure_reason)
+                                VALUES (%s, %s, 'sent', '')
+                                ON CONFLICT (message_id) DO NOTHING
+                            """, (str(wa_msg_id), mobile_e164))
+                        wa_conn.commit()
+                    finally:
+                        wa_conn.close()
+                except Exception as log_err:
+                    logging.warning(f"[SPARE_WA_LOG] Failed to log sent row: {log_err}")
+
+            # Update Google Sheet Column L ('STATUS') from PENDING -> PART PENDING (MSG1)
+            sheet_res = _update_sheet_spare_part_status(claim_id, existing_claim, status_value="PART PENDING (MSG1)")
+            log_detail = "WhatsApp sent"
+            if sheet_res.get("updated"):
+                log_detail = f"WhatsApp sent · {sheet_res.get('detail')}"
+                user_msg = "WhatsApp sent & Sheet STATUS updated to PART PENDING (MSG1)!"
+            else:
+                log_detail = f"WhatsApp sent · Sheet skipped/failed ({sheet_res.get('detail')})"
+                user_msg = f"WhatsApp sent! (Sheet update note: {sheet_res.get('detail')})"
+
+            _log_spare_part_event(claim_id, c_name, mobile, c_model, eta_status, mode_label, "sent", log_detail)
+            return {
+                'success': True,
+                'message': user_msg,
+                'notified_at': timestamp,
+                'mode': mode_label,
+                'sheet_updated': bool(sheet_res.get("updated")),
+            }
         else:
             err_msg = resp.get("error") or f"API returned status {resp.get('status_code', 'unknown')}"
-            return jsonify({'success': False, 'message': err_msg})
+            _log_spare_part_event(claim_id, c_name, mobile, c_model, eta_status, trigger_source.title(), "failed", err_msg)
+            return {'success': False, 'message': err_msg}
+
+
+def _maybe_auto_notify_spare_part(claim_id: str, new_onsitego_status: str):
+    """Trigger automatic WhatsApp spare-part notification when ONSITEGO - STATUS updates to ETA <date>."""
+    try:
+        if not _is_eta_with_date(new_onsitego_status):
+            return
+        if not get_auto_notify_spare_parts():
+            logging.info(f"[SPARE_AUTO] Auto-notify is OFF — skipping {claim_id} ({new_onsitego_status}).")
+            return
+        logging.info(f"[SPARE_AUTO] Detected ETA with date '{new_onsitego_status}' for {claim_id} — attempting auto-notify.")
+        res = _send_spare_part_notification(claim_id, trigger_source="auto", eta_value=new_onsitego_status, force=False)
+        logging.info(f"[SPARE_AUTO] Result for {claim_id}: {res}")
+    except Exception as e:
+        logging.error(f"[SPARE_AUTO] Unexpected error for {claim_id}: {e}", exc_info=True)
+
+
+@app.route('/notify-spare-parts')
+@admin_required
+def notify_spare_parts_page():
+    return render_template('notify_spare_parts.html')
+
+
+@app.route('/api/spare-parts/eta-claims', methods=['GET'])
+@admin_required
+def api_spare_parts_eta_claims():
+    """Return ETA-with-date claims from SPARE_PART_PORTAL_START_DATE onward (un-notified open + newly notified)."""
+    try:
+        refresh = request.args.get('refresh') == 'true'
+        claims = fetch_claims_from_db(force_refresh=refresh)
+        now = get_ist_now().replace(tzinfo=None)
+
+        eta_items = []
+        stats = {
+            'ready_eta_date': 0,
+            'notified_total': 0,
+            'notified_auto': 0,
+            'notified_manual': 0,
+            'all_eta': 0,
+        }
+
+        for c in claims:
+            onsitego = (c.onsitego_status or "").strip()
+            has_eta_date = _is_eta_with_date(onsitego)
+            if not has_eta_date:
+                continue
+
+            status_lower = str(c.status or "").strip().lower()
+            is_terminal = (status_lower in SPARE_PART_TERMINAL_STATUSES) or bool(c.complete)
+            notified = bool(c.spare_part_notified)
+            notified_at = c.spare_part_notified_at or ""
+            notified_date = _parse_spare_notified_date(notified_at) if notified else None
+
+            # Hide historical claims that were already notified BEFORE 02-12-2026
+            if notified and (not notified_date or notified_date < SPARE_PART_PORTAL_START_DATE):
+                continue
+
+            # Skip closed/cancelled claims unless they were notified on/after 02-12-2026
+            if is_terminal and not notified:
+                continue
+
+            age_days = max(0, (now - c.created_at.replace(tzinfo=None)).days) if c.created_at else 0
+            mobile = str(c.mobile_no or "").strip()
+            if '.' in mobile:
+                mobile = mobile.split('.')[0]
+
+            category = "notified" if notified else "eta_date"
+            stats['all_eta'] += 1
+            if notified:
+                stats['notified_total'] += 1
+                if (c.spare_part_notified_mode or "").lower() == "auto":
+                    stats['notified_auto'] += 1
+                else:
+                    stats['notified_manual'] += 1
+            else:
+                stats['ready_eta_date'] += 1
+
+            eta_items.append({
+                'claim_id': c.claim_id or "",
+                'sr_no': c.sr_no or "",
+                'submitted_date': c.created_at.strftime('%Y-%m-%d') if c.created_at else "",
+                'age_days': age_days,
+                'customer_name': c.customer_name or "",
+                'mobile_no': mobile,
+                'branch': c.branch or "",
+                'model': c.model or "",
+                'remarks': c.remarks or "",
+                'status': c.status or "",
+                'onsitego_status': onsitego,
+                'eta_date': _extract_eta_date_str(onsitego),
+                'has_eta_date': True,
+                'is_terminal': is_terminal,
+                'notified': notified,
+                'notified_at': notified_at,
+                'notified_mode': c.spare_part_notified_mode or "",
+                'notified_eta': c.spare_part_notified_eta or "",
+                'category': category,
+            })
+
+        # Sort: un-notified ETA with date first, then newly notified
+        order_map = {'eta_date': 0, 'notified': 1}
+        eta_items.sort(key=lambda x: (order_map.get(x['category'], 9), -x['age_days']))
+
+        # Load recent notification logs from DB (from start date onward)
+        logs = []
+        if PG_AVAILABLE:
+            try:
+                from services.pg_sync import _get_connection
+                conn = _get_connection()
+                try:
+                    _ensure_spare_part_tables(conn)
+                    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                        cur.execute("""
+                            SELECT id, claim_id, customer_name, mobile_number, model,
+                                   eta_status, trigger_mode, delivery_status, details,
+                                   TO_CHAR(created_at AT TIME ZONE 'Asia/Kolkata', 'DD-MM-YYYY HH12:MI AM') AS created_at_ist
+                            FROM spare_part_notification_logs
+                            WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date >= %s
+                            ORDER BY id DESC
+                            LIMIT 100;
+                        """, (SPARE_PART_PORTAL_START_DATE,))
+                        logs = [dict(r) for r in cur.fetchall()]
+                finally:
+                    conn.close()
+            except Exception as log_err:
+                logging.warning(f"[SPARE_API] Could not fetch logs: {log_err}")
+
+        return jsonify({
+            'success': True,
+            'auto_notify_enabled': get_auto_notify_spare_parts(),
+            'start_date': SPARE_PART_PORTAL_START_DATE.strftime('%d-%m-%Y'),
+            'stats': stats,
+            'claims': eta_items,
+            'logs': logs,
+        })
+    except Exception as e:
+        logging.error(f"[SPARE_API] Error loading ETA claims: {e}", exc_info=True)
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/spare-parts/auto-notify-toggle', methods=['POST'])
+@admin_required
+def api_spare_parts_auto_toggle():
+    try:
+        data = request.get_json(silent=True) or {}
+        enabled = bool(data.get('enabled', True))
+        saved = set_auto_notify_spare_parts(enabled)
+        logging.info(f"[SPARE_AUTO] Auto-notify toggled to {'ON' if saved else 'OFF'} by {session.get('username')}")
+        return jsonify({'success': True, 'auto_notify_enabled': saved})
+    except Exception as e:
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/spare-parts/bulk-notify', methods=['POST'])
+@admin_required
+def api_spare_parts_bulk_notify():
+    """Send WhatsApp spare-part notifications for a selected list of claim IDs."""
+    try:
+        data = request.get_json(silent=True) or {}
+        claim_ids = data.get('claim_ids', [])
+        force = bool(data.get('force', False))
+        if not isinstance(claim_ids, list) or not claim_ids:
+            return jsonify({'success': False, 'message': 'No claims selected.'}), 400
+        if len(claim_ids) > 50:
+            return jsonify({'success': False, 'message': 'Maximum 50 claims can be notified in one batch.'}), 400
+
+        results = []
+        sent_count = 0
+        skipped_count = 0
+        failed_count = 0
+
+        for raw_cid in claim_ids:
+            cid = str(raw_cid).strip()
+            if not cid:
+                continue
+            res = _send_spare_part_notification(cid, trigger_source="manual", force=force)
+            if res.get('success'):
+                sent_count += 1
+            elif res.get('skipped'):
+                skipped_count += 1
+            else:
+                failed_count += 1
+            results.append({'claim_id': cid, **res})
+
+        return jsonify({
+            'success': True,
+            'sent': sent_count,
+            'skipped': skipped_count,
+            'failed': failed_count,
+            'results': results,
+        })
+    except Exception as e:
+        logging.error(f"[SPARE_BULK] Error: {e}", exc_info=True)
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/notify-spare-parts/<string:id>', methods=['POST'])
+@login_required
+def notify_spare_parts(id):
+    try:
+        data = request.get_json(silent=True) or {}
+        force = bool(data.get('force', True))
+        res = _send_spare_part_notification(id, trigger_source="manual", force=force)
+        return jsonify(res)
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)})
 
@@ -4058,6 +4669,16 @@ def start_sheet_poller():
                         
                         upsert_claim_to_postgres(partial_row)
                         updates_made = True
+
+                        # Auto-notify customer on WhatsApp if an existing claim's ONSITEGO - STATUS
+                        # newly updated to an ETA with a date (e.g. "ETA 28.11.26")
+                        if (
+                            db_row
+                            and s_onsitego
+                            and s_onsitego.lower() != db_onsitego.lower()
+                            and _is_eta_with_date(s_onsitego)
+                        ):
+                            _maybe_auto_notify_spare_part(cid, s_onsitego)
                         
                 if updates_made:
                     global CLAIMS_CACHE

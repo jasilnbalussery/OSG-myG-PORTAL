@@ -1,0 +1,883 @@
+{% extends "layout.html" %}
+
+{% block content %}
+<div class="spare-notify-page">
+    <!-- Header -->
+    <div class="dashboard-header" style="align-items: center; flex-wrap: wrap; gap: 1rem;">
+        <div class="header-title">
+            <h1 style="display:flex; align-items:center; gap:0.6rem; font-size:1.8rem;">
+                <i class="ri-notification-3-line" style="color:#f59e0b;"></i>
+                Notify Spare Parts
+            </h1>
+            <p style="color:var(--text-secondary); margin-top:0.25rem;">
+                Automatic WhatsApp notifications when Onsitego updates an ETA date in the sheet
+            </p>
+        </div>
+
+        <div class="header-actions" style="display:flex; align-items:center; gap:0.85rem; flex-wrap:wrap;">
+            <!-- Auto-Notify Toggle -->
+            <div class="auto-toggle-card">
+                <div style="display:flex; flex-direction:column;">
+                    <span style="font-size:0.78rem; font-weight:700; color:#374151; letter-spacing:0.3px;">AUTO-NOTIFY (ETA DATE)</span>
+                    <span id="autoStatusText" style="font-size:0.74rem; color:#059669; font-weight:600;">Active · Polling Sheet</span>
+                </div>
+                <label class="toggle-switch" title="Turn automatic WhatsApp ETA notifications ON or OFF">
+                    <input type="checkbox" id="autoNotifyToggle" checked onchange="toggleAutoNotify(this.checked)">
+                    <span class="toggle-slider"></span>
+                </label>
+            </div>
+
+            <button class="btn-secondary" id="btnRefresh" onclick="loadEtaClaims(true)"
+                style="display:inline-flex; align-items:center; gap:0.45rem; padding:0.6rem 1.1rem;">
+                <i class="ri-refresh-line"></i> Refresh
+            </button>
+        </div>
+    </div>
+
+    <!-- KPI Cards -->
+    <div class="stats-grid" style="margin-bottom: 1.75rem;">
+        <div class="stat-card glass-panel kpi-clickable" onclick="switchTab('eta_date')" id="card-eta-date">
+            <div class="icon-box orange"><i class="ri-calendar-check-line"></i></div>
+            <div class="stat-info">
+                <h3>Ready (ETA with Date)</h3>
+                <span class="number" id="kpiReadyDate">0</span>
+                <span class="kpi-sub">Pending notification</span>
+            </div>
+        </div>
+        <div class="stat-card glass-panel kpi-clickable" onclick="switchTab('notified')" id="card-notified">
+            <div class="icon-box green"><i class="ri-checkbox-circle-line"></i></div>
+            <div class="stat-info">
+                <h3>Notified</h3>
+                <span class="number" id="kpiNotified">0</span>
+                <span class="kpi-sub" id="kpiNotifiedSub">0 Auto · 0 Manual (since 02-12-2026)</span>
+            </div>
+        </div>
+        <div class="stat-card glass-panel kpi-clickable" onclick="switchTab('all')" id="card-all">
+            <div class="icon-box blue"><i class="ri-list-check-2"></i></div>
+            <div class="stat-info">
+                <h3>All ETA Cases</h3>
+                <span class="number" id="kpiAllEta">0</span>
+                <span class="kpi-sub">Active from 02-12-2026 onward</span>
+            </div>
+        </div>
+    </div>
+
+    <!-- Main Panel -->
+    <div class="glass-panel table-container" style="padding: 1.5rem;">
+        <!-- Tabs + Search + Bulk Actions -->
+        <div class="toolbar-row">
+            <div class="filter-tabs" id="filterTabs">
+                <button class="filter-tab active" data-tab="eta_date" onclick="switchTab('eta_date')">
+                    Ready (ETA Date) <span class="tab-badge" id="badgeEtaDate">0</span>
+                </button>
+                <button class="filter-tab" data-tab="notified" onclick="switchTab('notified')">
+                    Notified <span class="tab-badge" id="badgeNotified">0</span>
+                </button>
+                <button class="filter-tab" data-tab="all" onclick="switchTab('all')">
+                    All ETA <span class="tab-badge" id="badgeAll">0</span>
+                </button>
+                <button class="filter-tab" data-tab="logs" onclick="switchTab('logs')">
+                    <i class="ri-history-line"></i> Notification Log <span class="tab-badge" id="badgeLogs">0</span>
+                </button>
+            </div>
+
+            <div class="toolbar-right">
+                <div class="spare-search-box">
+                    <i class="ri-search-line"></i>
+                    <input type="text" id="spareSearchInput" placeholder="Search mobile, claim ID, customer, ETA..."
+                        oninput="renderCurrentView()">
+                </div>
+                <button class="btn-bulk-send hidden" id="btnBulkSend" onclick="sendBulkSelected()">
+                    <i class="ri-whatsapp-line"></i> Notify Selected (<span id="selectedCount">0</span>)
+                </button>
+            </div>
+        </div>
+
+        <!-- Claims Table View -->
+        <div id="claimsTableWrap" class="table-responsive" style="margin-top: 1rem;">
+            <table class="spare-table">
+                <thead>
+                    <tr>
+                        <th style="width: 38px; text-align:center;">
+                            <input type="checkbox" id="selectAllCheckbox" onchange="toggleSelectAll(this.checked)">
+                        </th>
+                        <th>Claim ID</th>
+                        <th>Customer &amp; Mobile</th>
+                        <th>Branch &amp; Product</th>
+                        <th>Remarks</th>
+                        <th>Onsitego Status</th>
+                        <th>Notify Status</th>
+                        <th style="text-align:center;">Action</th>
+                    </tr>
+                </thead>
+                <tbody id="spareTableBody">
+                    <tr>
+                        <td colspan="8" style="text-align:center; padding:2.5rem; color:#6b7280;">
+                            Loading ETA claims...
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+
+        <!-- Logs Table View -->
+        <div id="logsTableWrap" class="table-responsive hidden" style="margin-top: 1rem;">
+            <table class="spare-table">
+                <thead>
+                    <tr>
+                        <th>Time (IST)</th>
+                        <th>Claim ID</th>
+                        <th>Customer &amp; Mobile</th>
+                        <th>Product</th>
+                        <th>ETA Status</th>
+                        <th>Mode</th>
+                        <th>Status</th>
+                        <th>Details</th>
+                    </tr>
+                </thead>
+                <tbody id="logsTableBody">
+                    <tr>
+                        <td colspan="8" style="text-align:center; padding:2.5rem; color:#6b7280;">
+                            No notification logs recorded yet.
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<!-- Toast Notification -->
+<div id="spareToast" class="spare-toast hidden"></div>
+
+<style>
+    .auto-toggle-card {
+        display: flex;
+        align-items: center;
+        gap: 0.9rem;
+        background: white;
+        padding: 0.55rem 1rem;
+        border-radius: 12px;
+        border: 1px solid #e5e7eb;
+        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.04);
+    }
+
+    .toggle-switch {
+        position: relative;
+        display: inline-block;
+        width: 48px;
+        height: 26px;
+        flex-shrink: 0;
+    }
+
+    .toggle-switch input {
+        opacity: 0;
+        width: 0;
+        height: 0;
+    }
+
+    .toggle-slider {
+        position: absolute;
+        cursor: pointer;
+        inset: 0;
+        background-color: #cbd5e1;
+        transition: 0.25s;
+        border-radius: 999px;
+    }
+
+    .toggle-slider:before {
+        position: absolute;
+        content: "";
+        height: 20px;
+        width: 20px;
+        left: 3px;
+        bottom: 3px;
+        background-color: white;
+        transition: 0.25s;
+        border-radius: 50%;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+    }
+
+    .toggle-switch input:checked + .toggle-slider {
+        background: linear-gradient(135deg, #10b981, #059669);
+    }
+
+    .toggle-switch input:checked + .toggle-slider:before {
+        transform: translateX(22px);
+    }
+
+    .kpi-clickable {
+        cursor: pointer;
+        transition: transform 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .kpi-clickable:hover {
+        transform: translateY(-2px);
+    }
+
+    .kpi-sub {
+        display: block;
+        font-size: 0.76rem;
+        color: #6b7280;
+        margin-top: 2px;
+    }
+
+    .toolbar-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 1rem;
+        border-bottom: 1px solid #e5e7eb;
+        padding-bottom: 1rem;
+    }
+
+    .filter-tabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.45rem;
+    }
+
+    .filter-tab {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.4rem;
+        padding: 0.5rem 0.95rem;
+        border-radius: 10px;
+        border: 1px solid #e5e7eb;
+        background: #f9fafb;
+        color: #4b5563;
+        font-size: 0.84rem;
+        font-weight: 600;
+        cursor: pointer;
+        transition: all 0.2s ease;
+    }
+
+    .filter-tab:hover {
+        background: #eff6ff;
+        color: #2563eb;
+        border-color: #bfdbfe;
+    }
+
+    .filter-tab.active {
+        background: #2563eb;
+        color: white;
+        border-color: #2563eb;
+    }
+
+    .tab-badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 20px;
+        height: 20px;
+        padding: 0 6px;
+        border-radius: 999px;
+        font-size: 0.74rem;
+        font-weight: 700;
+        background: rgba(0, 0, 0, 0.08);
+    }
+
+    .filter-tab.active .tab-badge {
+        background: rgba(255, 255, 255, 0.22);
+        color: white;
+    }
+
+    .toolbar-right {
+        display: flex;
+        align-items: center;
+        gap: 0.75rem;
+        flex-wrap: wrap;
+    }
+
+    .spare-search-box {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        background: #f9fafb;
+        border: 1px solid #e5e7eb;
+        border-radius: 10px;
+        padding: 0.48rem 0.85rem;
+        min-width: 260px;
+    }
+
+    .spare-search-box input {
+        border: none;
+        outline: none;
+        background: transparent;
+        font-size: 0.88rem;
+        width: 100%;
+        color: #111827;
+    }
+
+    .btn-bulk-send {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        background: linear-gradient(135deg, #f59e0b, #d97706);
+        color: white;
+        border: none;
+        padding: 0.55rem 1.1rem;
+        border-radius: 10px;
+        font-weight: 600;
+        font-size: 0.86rem;
+        cursor: pointer;
+        box-shadow: 0 3px 10px rgba(245, 158, 11, 0.28);
+        transition: all 0.2s ease;
+    }
+
+    .btn-bulk-send:hover {
+        transform: translateY(-1px);
+        box-shadow: 0 5px 14px rgba(245, 158, 11, 0.38);
+    }
+
+    .btn-bulk-send:disabled {
+        opacity: 0.6;
+        cursor: not-allowed;
+        transform: none;
+    }
+
+    .spare-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.88rem;
+    }
+
+    .spare-table th {
+        text-align: left;
+        padding: 0.85rem 0.9rem;
+        font-size: 0.74rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.4px;
+        color: #6b7280;
+        background: #f9fafb;
+        border-bottom: 1px solid #e5e7eb;
+        white-space: nowrap;
+    }
+
+    .spare-table td {
+        padding: 0.9rem;
+        border-bottom: 1px solid #f1f5f9;
+        vertical-align: middle;
+        color: #1f2937;
+    }
+
+    .spare-table tbody tr:hover {
+        background: #f8fafc;
+    }
+
+    .eta-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.3rem;
+        padding: 0.3rem 0.7rem;
+        border-radius: 999px;
+        font-size: 0.78rem;
+        font-weight: 700;
+        white-space: nowrap;
+    }
+
+    .eta-pill.has-date {
+        background: #dbeafe;
+        color: #1d4ed8;
+        border: 1px solid #bfdbfe;
+    }
+
+    .eta-pill.pending {
+        background: #fef3c7;
+        color: #92400e;
+        border: 1px solid #fde68a;
+    }
+
+    .notify-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.3rem;
+        padding: 0.25rem 0.65rem;
+        border-radius: 999px;
+        font-size: 0.75rem;
+        font-weight: 700;
+        white-space: nowrap;
+    }
+
+    .notify-badge.auto {
+        background: #d1fae5;
+        color: #065f46;
+    }
+
+    .notify-badge.manual {
+        background: #e0f2fe;
+        color: #0369a1;
+    }
+
+    .notify-badge.unsent {
+        background: #fee2e2;
+        color: #b91c1c;
+    }
+
+    .notify-badge.failed {
+        background: #fee2e2;
+        color: #991b1b;
+    }
+
+    .btn-notify-row {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        background: #f59e0b;
+        color: white;
+        border: none;
+        padding: 0.45rem 0.85rem;
+        border-radius: 8px;
+        font-size: 0.8rem;
+        font-weight: 600;
+        cursor: pointer;
+        transition: all 0.18s ease;
+        white-space: nowrap;
+    }
+
+    .btn-notify-row:hover {
+        background: #d97706;
+        transform: translateY(-1px);
+    }
+
+    .btn-notify-row:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+        transform: none;
+    }
+
+    .btn-resend-sm {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.25rem;
+        background: #f3f4f6;
+        color: #4b5563;
+        border: 1px solid #d1d5db;
+        padding: 0.35rem 0.65rem;
+        border-radius: 7px;
+        font-size: 0.75rem;
+        font-weight: 600;
+        cursor: pointer;
+        white-space: nowrap;
+    }
+
+    .btn-resend-sm:hover {
+        background: #e5e7eb;
+        color: #111827;
+    }
+
+    .wa-mini-link {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 24px;
+        height: 24px;
+        border-radius: 50%;
+        background: #25D366;
+        color: white;
+        text-decoration: none;
+        font-size: 0.85rem;
+        margin-left: 4px;
+        vertical-align: middle;
+    }
+
+    .spare-toast {
+        position: fixed;
+        bottom: 24px;
+        right: 24px;
+        z-index: 2000;
+        padding: 0.9rem 1.35rem;
+        border-radius: 12px;
+        font-size: 0.9rem;
+        font-weight: 600;
+        color: white;
+        box-shadow: 0 10px 25px rgba(0, 0, 0, 0.18);
+        max-width: 420px;
+    }
+
+    .spare-toast.success {
+        background: linear-gradient(135deg, #10b981, #059669);
+    }
+
+    .spare-toast.error {
+        background: linear-gradient(135deg, #ef4444, #dc2626);
+    }
+
+    .spare-toast.info {
+        background: linear-gradient(135deg, #3b82f6, #2563eb);
+    }
+</style>
+
+<script>
+    let allEtaClaims = [];
+    let allLogs = [];
+    let currentTab = 'eta_date';
+    let selectedIds = new Set();
+
+    document.addEventListener('DOMContentLoaded', () => {
+        loadEtaClaims(false);
+    });
+
+    function showToast(msg, type = 'info') {
+        const el = document.getElementById('spareToast');
+        el.textContent = msg;
+        el.className = `spare-toast ${type}`;
+        clearTimeout(window._spareToastTimer);
+        window._spareToastTimer = setTimeout(() => {
+            el.classList.add('hidden');
+        }, 4200);
+    }
+
+    function escapeHtml(str) {
+        return String(str || '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    async function loadEtaClaims(forceRefresh = false) {
+        const btn = document.getElementById('btnRefresh');
+        if (btn) btn.disabled = true;
+        try {
+            const url = forceRefresh ? '/api/spare-parts/eta-claims?refresh=true' : '/api/spare-parts/eta-claims';
+            const resp = await fetch(url);
+            const data = await resp.json();
+            if (!data.success) {
+                showToast(data.message || 'Failed to load ETA claims', 'error');
+                return;
+            }
+
+            allEtaClaims = data.claims || [];
+            allLogs = data.logs || [];
+            selectedIds.clear();
+
+            // Auto-notify switch state
+            const toggle = document.getElementById('autoNotifyToggle');
+            toggle.checked = !!data.auto_notify_enabled;
+            updateAutoStatusLabel(!!data.auto_notify_enabled);
+
+            // KPIs & badges
+            const st = data.stats || {};
+            const startDate = data.start_date || '02-12-2026';
+            document.getElementById('kpiReadyDate').textContent = st.ready_eta_date || 0;
+            document.getElementById('kpiNotified').textContent = st.notified_total || 0;
+            document.getElementById('kpiNotifiedSub').textContent =
+                `${st.notified_auto || 0} Auto · ${st.notified_manual || 0} Manual (since ${startDate})`;
+            document.getElementById('kpiAllEta').textContent = st.all_eta || 0;
+
+            document.getElementById('badgeEtaDate').textContent = st.ready_eta_date || 0;
+            document.getElementById('badgeNotified').textContent = st.notified_total || 0;
+            document.getElementById('badgeAll').textContent = allEtaClaims.length;
+            document.getElementById('badgeLogs').textContent = allLogs.length;
+
+            renderCurrentView();
+        } catch (err) {
+            console.error(err);
+            showToast('Network error while loading ETA claims', 'error');
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+
+    function updateAutoStatusLabel(enabled) {
+        const lbl = document.getElementById('autoStatusText');
+        if (enabled) {
+            lbl.textContent = 'Active · Auto-sending on new ETA date';
+            lbl.style.color = '#059669';
+        } else {
+            lbl.textContent = 'Paused · Manual send only';
+            lbl.style.color = '#dc2626';
+        }
+    }
+
+    async function toggleAutoNotify(enabled) {
+        const toggle = document.getElementById('autoNotifyToggle');
+        try {
+            const resp = await fetch('/api/spare-parts/auto-notify-toggle', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled })
+            });
+            const data = await resp.json();
+            if (data.success) {
+                updateAutoStatusLabel(data.auto_notify_enabled);
+                showToast(
+                    data.auto_notify_enabled
+                        ? 'Auto-Notify enabled for newly updated ETA dates'
+                        : 'Auto-Notify paused (manual send still available)',
+                    data.auto_notify_enabled ? 'success' : 'info'
+                );
+            } else {
+                toggle.checked = !enabled;
+                showToast(data.message || 'Could not update setting', 'error');
+            }
+        } catch (err) {
+            toggle.checked = !enabled;
+            showToast('Failed to update auto-notify setting', 'error');
+        }
+    }
+
+    function switchTab(tab) {
+        currentTab = tab;
+        selectedIds.clear();
+        document.querySelectorAll('.filter-tab').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.tab === tab);
+        });
+        renderCurrentView();
+    }
+
+    function getFilteredClaims() {
+        const q = (document.getElementById('spareSearchInput').value || '').trim().toLowerCase();
+        return allEtaClaims.filter(c => {
+            if (currentTab === 'eta_date' && c.category !== 'eta_date') return false;
+            if (currentTab === 'notified' && !c.notified) return false;
+            if (q) {
+                const hay = [
+                    c.claim_id, c.sr_no, c.customer_name, c.mobile_no,
+                    c.branch, c.model, c.remarks, c.onsitego_status
+                ].join(' ').toLowerCase();
+                if (!hay.includes(q)) return false;
+            }
+            return true;
+        });
+    }
+
+    function renderCurrentView() {
+        const claimsWrap = document.getElementById('claimsTableWrap');
+        const logsWrap = document.getElementById('logsTableWrap');
+        const bulkBtn = document.getElementById('btnBulkSend');
+
+        if (currentTab === 'logs') {
+            claimsWrap.classList.add('hidden');
+            logsWrap.classList.remove('hidden');
+            bulkBtn.classList.add('hidden');
+            renderLogsTable();
+            return;
+        }
+
+        logsWrap.classList.add('hidden');
+        claimsWrap.classList.remove('hidden');
+
+        const rows = getFilteredClaims();
+        const tbody = document.getElementById('spareTableBody');
+        const selectAll = document.getElementById('selectAllCheckbox');
+        if (selectAll) selectAll.checked = false;
+
+        if (!rows.length) {
+            tbody.innerHTML = `
+                <tr>
+                    <td colspan="8" style="text-align:center; padding:2.5rem; color:#6b7280;">
+                        No claims found in this view.
+                    </td>
+                </tr>`;
+            updateBulkButton();
+            return;
+        }
+
+        tbody.innerHTML = rows.map(c => {
+            const checked = selectedIds.has(c.claim_id) ? 'checked' : '';
+            const etaClass = c.has_eta_date ? 'has-date' : 'pending';
+            const etaIcon = c.has_eta_date ? 'ri-calendar-check-line' : 'ri-time-line';
+
+            let notifyHtml = `<span class="notify-badge unsent"><i class="ri-close-circle-line"></i> Not Sent</span>`;
+            if (c.notified) {
+                const isAuto = (c.notified_mode || '').toLowerCase() === 'auto';
+                const cls = isAuto ? 'auto' : 'manual';
+                const label = isAuto ? 'Auto-Sent' : 'Sent';
+                notifyHtml = `
+                    <span class="notify-badge ${cls}">
+                        <i class="ri-checkbox-circle-line"></i> ${label}
+                    </span>
+                    ${c.notified_at ? `<div style="font-size:0.74rem; color:#6b7280; margin-top:3px;">${escapeHtml(c.notified_at)}</div>` : ''}
+                `;
+            }
+
+            const actionHtml = c.notified
+                ? `<button class="btn-resend-sm" onclick="sendSingle('${escapeHtml(c.claim_id)}', true, this)">
+                       <i class="ri-refresh-line"></i> Resend
+                   </button>`
+                : `<button class="btn-notify-row" onclick="sendSingle('${escapeHtml(c.claim_id)}', false, this)">
+                       <i class="ri-whatsapp-line"></i> Notify
+                   </button>`;
+
+            const waLink = c.mobile_no
+                ? `<a class="wa-mini-link" href="https://wa.me/91${encodeURIComponent(c.mobile_no)}" target="_blank" rel="noopener noreferrer" title="Open WhatsApp chat"><i class="ri-whatsapp-line"></i></a>`
+                : '';
+
+            return `
+                <tr>
+                    <td style="text-align:center;">
+                        <input type="checkbox" class="row-checkbox" value="${escapeHtml(c.claim_id)}" ${checked}
+                            onchange="toggleRowSelect('${escapeHtml(c.claim_id)}', this.checked)">
+                    </td>
+                    <td>
+                        <div style="font-weight:700; color:#2563eb; font-family:monospace;">${escapeHtml(c.claim_id)}</div>
+                        <div style="font-size:0.75rem; color:#6b7280;">${escapeHtml(c.submitted_date)} · ${c.age_days}d</div>
+                    </td>
+                    <td>
+                        <div style="font-weight:600;">${escapeHtml(c.customer_name)}</div>
+                        <div style="font-size:0.8rem; color:#4b5563;">${escapeHtml(c.mobile_no)} ${waLink}</div>
+                    </td>
+                    <td>
+                        <div style="font-weight:500; max-width:240px;">${escapeHtml(c.model || '-')}</div>
+                        <div style="font-size:0.75rem; color:#6b7280;">${escapeHtml(c.branch || '-')}</div>
+                    </td>
+                    <td style="max-width:200px; font-size:0.82rem; color:#4b5563;">${escapeHtml(c.remarks || '-')}</td>
+                    <td>
+                        <span class="eta-pill ${etaClass}">
+                            <i class="${etaIcon}"></i> ${escapeHtml(c.onsitego_status)}
+                        </span>
+                    </td>
+                    <td>${notifyHtml}</td>
+                    <td style="text-align:center;">${actionHtml}</td>
+                </tr>
+            `;
+        }).join('');
+
+        updateBulkButton();
+    }
+
+    function renderLogsTable() {
+        const q = (document.getElementById('spareSearchInput').value || '').trim().toLowerCase();
+        const filtered = allLogs.filter(l => {
+            if (!q) return true;
+            const hay = [l.claim_id, l.customer_name, l.mobile_number, l.model, l.eta_status, l.trigger_mode, l.delivery_status, l.details]
+                .join(' ').toLowerCase();
+            return hay.includes(q);
+        });
+
+        const tbody = document.getElementById('logsTableBody');
+        if (!filtered.length) {
+            tbody.innerHTML = `
+                <tr>
+                    <td colspan="8" style="text-align:center; padding:2.5rem; color:#6b7280;">
+                        No notification logs found yet.
+                    </td>
+                </tr>`;
+            return;
+        }
+
+        tbody.innerHTML = filtered.map(l => {
+            const isAuto = (l.trigger_mode || '').toLowerCase() === 'auto';
+            const modeCls = isAuto ? 'auto' : 'manual';
+            const isSent = (l.delivery_status || '').toLowerCase() === 'sent';
+            const stCls = isSent ? 'auto' : 'failed';
+            return `
+                <tr>
+                    <td style="white-space:nowrap; font-size:0.8rem;">${escapeHtml(l.created_at_ist || '')}</td>
+                    <td style="font-weight:700; color:#2563eb; font-family:monospace;">${escapeHtml(l.claim_id)}</td>
+                    <td>
+                        <div style="font-weight:600;">${escapeHtml(l.customer_name)}</div>
+                        <div style="font-size:0.78rem; color:#6b7280;">${escapeHtml(l.mobile_number)}</div>
+                    </td>
+                    <td style="max-width:200px; font-size:0.82rem;">${escapeHtml(l.model || '-')}</td>
+                    <td><span class="eta-pill has-date">${escapeHtml(l.eta_status || '-')}</span></td>
+                    <td><span class="notify-badge ${modeCls}">${escapeHtml(l.trigger_mode || '')}</span></td>
+                    <td><span class="notify-badge ${stCls}">${escapeHtml((l.delivery_status || '').toUpperCase())}</span></td>
+                    <td style="font-size:0.8rem; color:#4b5563; max-width:240px;">${escapeHtml(l.details || '')}</td>
+                </tr>
+            `;
+        }).join('');
+    }
+
+    function toggleRowSelect(claimId, checked) {
+        if (checked) selectedIds.add(claimId);
+        else selectedIds.delete(claimId);
+        updateBulkButton();
+    }
+
+    function toggleSelectAll(checked) {
+        selectedIds.clear();
+        document.querySelectorAll('.row-checkbox').forEach(cb => {
+            cb.checked = checked;
+            if (checked) selectedIds.add(cb.value);
+        });
+        updateBulkButton();
+    }
+
+    function updateBulkButton() {
+        const btn = document.getElementById('btnBulkSend');
+        const countEl = document.getElementById('selectedCount');
+        const count = selectedIds.size;
+        countEl.textContent = count;
+        if (count > 0 && currentTab !== 'logs') {
+            btn.classList.remove('hidden');
+        } else {
+            btn.classList.add('hidden');
+        }
+    }
+
+    async function sendSingle(claimId, isResend, btnEl) {
+        const msg = isResend
+            ? `This customer was already notified. Re-send Spare Parts WhatsApp notification for ${claimId}?`
+            : `Send Spare Parts WhatsApp notification for ${claimId}?`;
+        if (!confirm(msg)) return;
+
+        const origHtml = btnEl.innerHTML;
+        btnEl.disabled = true;
+        btnEl.innerHTML = '<i class="ri-loader-4-line"></i> Sending...';
+
+        try {
+            const resp = await fetch(`/api/notify-spare-parts/${encodeURIComponent(claimId)}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ force: isResend })
+            });
+            const data = await resp.json();
+            if (data.success) {
+                showToast(data.message || `WhatsApp notification sent for ${claimId}`, 'success');
+                await loadEtaClaims(true);
+            } else {
+                showToast(data.message || 'Failed to send notification', 'error');
+                btnEl.disabled = false;
+                btnEl.innerHTML = origHtml;
+            }
+        } catch (err) {
+            showToast('Network error while sending notification', 'error');
+            btnEl.disabled = false;
+            btnEl.innerHTML = origHtml;
+        }
+    }
+
+    async function sendBulkSelected() {
+        const ids = Array.from(selectedIds);
+        if (!ids.length) return;
+        const allowResend = currentTab === 'notified';
+        const confirmMsg = allowResend
+            ? `Re-send Spare Parts WhatsApp notification to ${ids.length} already-notified customer(s)?`
+            : `Send Spare Parts WhatsApp notification to ${ids.length} selected customer(s)? (Already-notified claims will be skipped automatically.)`;
+        if (!confirm(confirmMsg)) return;
+
+        const btn = document.getElementById('btnBulkSend');
+        btn.disabled = true;
+        btn.innerHTML = `<i class="ri-loader-4-line"></i> Sending ${ids.length}...`;
+
+        try {
+            const resp = await fetch('/api/spare-parts/bulk-notify', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ claim_ids: ids, force: allowResend })
+            });
+            const data = await resp.json();
+            if (data.success) {
+                showToast(
+                    `Done: ${data.sent} sent, ${data.skipped} skipped, ${data.failed} failed`,
+                    data.failed > 0 ? 'info' : 'success'
+                );
+                await loadEtaClaims(true);
+            } else {
+                showToast(data.message || 'Bulk notify failed', 'error');
+            }
+        } catch (err) {
+            showToast('Network error during bulk notify', 'error');
+        } finally {
+            btn.disabled = false;
+            btn.innerHTML = `<i class="ri-whatsapp-line"></i> Notify Selected (<span id="selectedCount">0</span>)`;
+        }
+    }
+</script>
+{% endblock %}

@@ -63,6 +63,10 @@ SHEET_COLUMNS = [
     "Settlement Mail to Accounts(Yes/No)",
     "Last Updated Timestamp",
     "Last_Notified_Status",
+    "Spare Part Notified",
+    "Spare Part Notified At",
+    "Spare Part Notified Mode",
+    "Spare Part Notified ETA",
     
     # Alternative legacy column names used by app.py
     "Customer Confirmation",
@@ -197,6 +201,11 @@ PROTECTED_WORKFLOW_COLS = {
     "invoice_sent_to_onsitego_date",
     # Completion flag
     "complete",
+    # Spare parts notification tracking (never overwritten with NULL by sheet sync)
+    "spare_part_notified",
+    "spare_part_notified_at",
+    "spare_part_notified_mode",
+    "spare_part_notified_eta",
 }
 
 # ---------------------------------------------------------------------------
