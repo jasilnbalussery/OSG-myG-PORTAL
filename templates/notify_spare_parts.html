@@ -36,7 +36,7 @@
 
     <!-- KPI Cards -->
     <div class="stats-grid" style="margin-bottom: 1.75rem;">
-        <div class="stat-card glass-panel kpi-clickable" onclick="switchTab('eta_date')" id="card-eta-date">
+        <div class="stat-card glass-panel kpi-clickable" onclick="switchSpareTab('eta_date')" id="card-eta-date">
             <div class="icon-box orange"><i class="ri-calendar-check-line"></i></div>
             <div class="stat-info">
                 <h3>Ready (ETA with Date)</h3>
@@ -44,7 +44,7 @@
                 <span class="kpi-sub">Pending notification</span>
             </div>
         </div>
-        <div class="stat-card glass-panel kpi-clickable" onclick="switchTab('notified')" id="card-notified">
+        <div class="stat-card glass-panel kpi-clickable" onclick="switchSpareTab('notified')" id="card-notified">
             <div class="icon-box green"><i class="ri-checkbox-circle-line"></i></div>
             <div class="stat-info">
                 <h3>Notified</h3>
@@ -52,7 +52,7 @@
                 <span class="kpi-sub" id="kpiNotifiedSub">0 Auto · 0 Manual (since 02-12-2026)</span>
             </div>
         </div>
-        <div class="stat-card glass-panel kpi-clickable" onclick="switchTab('all')" id="card-all">
+        <div class="stat-card glass-panel kpi-clickable" onclick="switchSpareTab('all')" id="card-all">
             <div class="icon-box blue"><i class="ri-list-check-2"></i></div>
             <div class="stat-info">
                 <h3>All ETA Cases</h3>
@@ -64,20 +64,27 @@
 
     <!-- Main Panel -->
     <div class="glass-panel table-container" style="padding: 1.5rem;">
-        <!-- Tabs + Search + Bulk Actions -->
+        <!-- Tabs + Download Excel + Search + Bulk Actions -->
         <div class="toolbar-row">
-            <div class="filter-tabs" id="filterTabs">
-                <button class="filter-tab active" data-tab="eta_date" onclick="switchTab('eta_date')">
-                    Ready (ETA Date) <span class="tab-badge" id="badgeEtaDate">0</span>
-                </button>
-                <button class="filter-tab" data-tab="notified" onclick="switchTab('notified')">
-                    Notified <span class="tab-badge" id="badgeNotified">0</span>
-                </button>
-                <button class="filter-tab" data-tab="all" onclick="switchTab('all')">
-                    All ETA <span class="tab-badge" id="badgeAll">0</span>
-                </button>
-                <button class="filter-tab" data-tab="logs" onclick="switchTab('logs')">
-                    <i class="ri-history-line"></i> Notification Log <span class="tab-badge" id="badgeLogs">0</span>
+            <div class="toolbar-left">
+                <div class="filter-tabs" id="filterTabs">
+                    <button class="filter-tab active" data-tab="eta_date" onclick="switchSpareTab('eta_date')">
+                        Ready (ETA Date) <span class="tab-badge" id="badgeEtaDate">0</span>
+                    </button>
+                    <button class="filter-tab" data-tab="notified" onclick="switchSpareTab('notified')">
+                        Notified <span class="tab-badge" id="badgeNotified">0</span>
+                    </button>
+                    <button class="filter-tab" data-tab="all" onclick="switchSpareTab('all')">
+                        All ETA <span class="tab-badge" id="badgeAll">0</span>
+                    </button>
+                    <button class="filter-tab" data-tab="logs" onclick="switchSpareTab('logs')">
+                        <i class="ri-history-line"></i> Notification Log <span class="tab-badge" id="badgeLogs">0</span>
+                    </button>
+                </div>
+
+                <button class="btn-download-excel" id="btnDownloadSpareExcel" onclick="downloadSpareExcel()"
+                    title="Download current report as Excel (.xlsx)">
+                    <i class="ri-file-excel-2-line"></i> Download Excel
                 </button>
             </div>
 
@@ -232,10 +239,49 @@
         padding-bottom: 1rem;
     }
 
+    .toolbar-left {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 0.65rem;
+    }
+
     .filter-tabs {
         display: flex;
         flex-wrap: wrap;
         gap: 0.45rem;
+    }
+
+    .btn-download-excel {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        background: linear-gradient(135deg, #217346, #1e6b40);
+        color: white;
+        border: none;
+        padding: 0.52rem 1.05rem;
+        border-radius: 10px;
+        font-size: 0.84rem;
+        font-weight: 600;
+        cursor: pointer;
+        box-shadow: 0 3px 10px rgba(33, 115, 70, 0.25);
+        transition: all 0.2s ease;
+        white-space: nowrap;
+    }
+
+    .btn-download-excel:hover {
+        transform: translateY(-1px);
+        box-shadow: 0 5px 14px rgba(33, 115, 70, 0.35);
+    }
+
+    .btn-download-excel:disabled {
+        opacity: 0.65;
+        cursor: not-allowed;
+        transform: none;
+    }
+
+    .btn-download-excel i {
+        font-size: 1.05rem;
     }
 
     .filter-tab {
@@ -574,6 +620,15 @@
             document.getElementById('badgeAll').textContent = allEtaClaims.length;
             document.getElementById('badgeLogs').textContent = allLogs.length;
 
+            // If Ready tab is empty on initial load, switch automatically to All ETA so data shows right away
+            if (!window._spareInitialTabPicked) {
+                window._spareInitialTabPicked = true;
+                if ((st.ready_eta_date || 0) === 0 && allEtaClaims.length > 0) {
+                    switchSpareTab('all');
+                    return;
+                }
+            }
+
             renderCurrentView();
         } catch (err) {
             console.error(err);
@@ -621,13 +676,32 @@
         }
     }
 
-    function switchTab(tab) {
+    function switchSpareTab(tab) {
         currentTab = tab;
         selectedIds.clear();
         document.querySelectorAll('.filter-tab').forEach(btn => {
             btn.classList.toggle('active', btn.dataset.tab === tab);
         });
         renderCurrentView();
+    }
+
+    function downloadSpareExcel() {
+        const q = (document.getElementById('spareSearchInput')?.value || '').trim();
+        const params = new URLSearchParams({ tab: currentTab });
+        if (q) params.set('q', q);
+
+        const btn = document.getElementById('btnDownloadSpareExcel');
+        if (btn) {
+            btn.disabled = true;
+            btn.innerHTML = '<i class="ri-loader-4-line"></i> Preparing...';
+            setTimeout(() => {
+                btn.disabled = false;
+                btn.innerHTML = '<i class="ri-file-excel-2-line"></i> Download Excel';
+            }, 1800);
+        }
+
+        window.location.href = `/api/spare-parts/download-excel?${params.toString()}`;
+        showToast('Downloading Excel report...', 'info');
     }
 
     function getFilteredClaims() {

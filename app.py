@@ -2503,109 +2503,116 @@ def notify_spare_parts_page():
     return render_template('notify_spare_parts.html')
 
 
+def _collect_spare_parts_data(force_refresh=False, log_limit=100):
+    """Collect ETA-with-date claims (from SPARE_PART_PORTAL_START_DATE onward), KPI stats, and notification logs."""
+    claims = fetch_claims_from_db(force_refresh=force_refresh)
+    now = get_ist_now().replace(tzinfo=None)
+
+    eta_items = []
+    stats = {
+        'ready_eta_date': 0,
+        'notified_total': 0,
+        'notified_auto': 0,
+        'notified_manual': 0,
+        'all_eta': 0,
+    }
+
+    for c in claims:
+        onsitego = (c.onsitego_status or "").strip()
+        has_eta_date = _is_eta_with_date(onsitego)
+        if not has_eta_date:
+            continue
+
+        status_lower = str(c.status or "").strip().lower()
+        is_terminal = (status_lower in SPARE_PART_TERMINAL_STATUSES) or bool(c.complete)
+        notified = bool(c.spare_part_notified)
+        notified_at = c.spare_part_notified_at or ""
+        notified_date = _parse_spare_notified_date(notified_at) if notified else None
+
+        # Hide historical claims that were already notified BEFORE 02-12-2026
+        if notified and (not notified_date or notified_date < SPARE_PART_PORTAL_START_DATE):
+            continue
+
+        # Skip closed/cancelled claims unless they were notified on/after 02-12-2026
+        if is_terminal and not notified:
+            continue
+
+        age_days = max(0, (now - c.created_at.replace(tzinfo=None)).days) if c.created_at else 0
+        mobile = str(c.mobile_no or "").strip()
+        if '.' in mobile:
+            mobile = mobile.split('.')[0]
+
+        category = "notified" if notified else "eta_date"
+        stats['all_eta'] += 1
+        if notified:
+            stats['notified_total'] += 1
+            if (c.spare_part_notified_mode or "").lower() == "auto":
+                stats['notified_auto'] += 1
+            else:
+                stats['notified_manual'] += 1
+        else:
+            stats['ready_eta_date'] += 1
+
+        eta_items.append({
+            'claim_id': c.claim_id or "",
+            'sr_no': c.sr_no or "",
+            'submitted_date': c.created_at.strftime('%Y-%m-%d') if c.created_at else "",
+            'age_days': age_days,
+            'customer_name': c.customer_name or "",
+            'mobile_no': mobile,
+            'branch': c.branch or "",
+            'model': c.model or "",
+            'remarks': c.remarks or "",
+            'status': c.status or "",
+            'onsitego_status': onsitego,
+            'eta_date': _extract_eta_date_str(onsitego),
+            'has_eta_date': True,
+            'is_terminal': is_terminal,
+            'notified': notified,
+            'notified_at': notified_at,
+            'notified_mode': c.spare_part_notified_mode or "",
+            'notified_eta': c.spare_part_notified_eta or "",
+            'category': category,
+        })
+
+    # Sort: un-notified ETA with date first, then newly notified
+    order_map = {'eta_date': 0, 'notified': 1}
+    eta_items.sort(key=lambda x: (order_map.get(x['category'], 9), -x['age_days']))
+
+    # Load notification logs from DB (from start date onward)
+    logs = []
+    if PG_AVAILABLE:
+        try:
+            from services.pg_sync import _get_connection
+            conn = _get_connection()
+            try:
+                _ensure_spare_part_tables(conn)
+                with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                    cur.execute("""
+                        SELECT id, claim_id, customer_name, mobile_number, model,
+                               eta_status, trigger_mode, delivery_status, details,
+                               TO_CHAR(created_at AT TIME ZONE 'Asia/Kolkata', 'DD-MM-YYYY HH12:MI AM') AS created_at_ist
+                        FROM spare_part_notification_logs
+                        WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date >= %s
+                        ORDER BY id DESC
+                        LIMIT %s;
+                    """, (SPARE_PART_PORTAL_START_DATE, int(log_limit)))
+                    logs = [dict(r) for r in cur.fetchall()]
+            finally:
+                conn.close()
+        except Exception as log_err:
+            logging.warning(f"[SPARE_API] Could not fetch logs: {log_err}")
+
+    return eta_items, stats, logs
+
+
 @app.route('/api/spare-parts/eta-claims', methods=['GET'])
 @admin_required
 def api_spare_parts_eta_claims():
     """Return ETA-with-date claims from SPARE_PART_PORTAL_START_DATE onward (un-notified open + newly notified)."""
     try:
         refresh = request.args.get('refresh') == 'true'
-        claims = fetch_claims_from_db(force_refresh=refresh)
-        now = get_ist_now().replace(tzinfo=None)
-
-        eta_items = []
-        stats = {
-            'ready_eta_date': 0,
-            'notified_total': 0,
-            'notified_auto': 0,
-            'notified_manual': 0,
-            'all_eta': 0,
-        }
-
-        for c in claims:
-            onsitego = (c.onsitego_status or "").strip()
-            has_eta_date = _is_eta_with_date(onsitego)
-            if not has_eta_date:
-                continue
-
-            status_lower = str(c.status or "").strip().lower()
-            is_terminal = (status_lower in SPARE_PART_TERMINAL_STATUSES) or bool(c.complete)
-            notified = bool(c.spare_part_notified)
-            notified_at = c.spare_part_notified_at or ""
-            notified_date = _parse_spare_notified_date(notified_at) if notified else None
-
-            # Hide historical claims that were already notified BEFORE 02-12-2026
-            if notified and (not notified_date or notified_date < SPARE_PART_PORTAL_START_DATE):
-                continue
-
-            # Skip closed/cancelled claims unless they were notified on/after 02-12-2026
-            if is_terminal and not notified:
-                continue
-
-            age_days = max(0, (now - c.created_at.replace(tzinfo=None)).days) if c.created_at else 0
-            mobile = str(c.mobile_no or "").strip()
-            if '.' in mobile:
-                mobile = mobile.split('.')[0]
-
-            category = "notified" if notified else "eta_date"
-            stats['all_eta'] += 1
-            if notified:
-                stats['notified_total'] += 1
-                if (c.spare_part_notified_mode or "").lower() == "auto":
-                    stats['notified_auto'] += 1
-                else:
-                    stats['notified_manual'] += 1
-            else:
-                stats['ready_eta_date'] += 1
-
-            eta_items.append({
-                'claim_id': c.claim_id or "",
-                'sr_no': c.sr_no or "",
-                'submitted_date': c.created_at.strftime('%Y-%m-%d') if c.created_at else "",
-                'age_days': age_days,
-                'customer_name': c.customer_name or "",
-                'mobile_no': mobile,
-                'branch': c.branch or "",
-                'model': c.model or "",
-                'remarks': c.remarks or "",
-                'status': c.status or "",
-                'onsitego_status': onsitego,
-                'eta_date': _extract_eta_date_str(onsitego),
-                'has_eta_date': True,
-                'is_terminal': is_terminal,
-                'notified': notified,
-                'notified_at': notified_at,
-                'notified_mode': c.spare_part_notified_mode or "",
-                'notified_eta': c.spare_part_notified_eta or "",
-                'category': category,
-            })
-
-        # Sort: un-notified ETA with date first, then newly notified
-        order_map = {'eta_date': 0, 'notified': 1}
-        eta_items.sort(key=lambda x: (order_map.get(x['category'], 9), -x['age_days']))
-
-        # Load recent notification logs from DB (from start date onward)
-        logs = []
-        if PG_AVAILABLE:
-            try:
-                from services.pg_sync import _get_connection
-                conn = _get_connection()
-                try:
-                    _ensure_spare_part_tables(conn)
-                    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                        cur.execute("""
-                            SELECT id, claim_id, customer_name, mobile_number, model,
-                                   eta_status, trigger_mode, delivery_status, details,
-                                   TO_CHAR(created_at AT TIME ZONE 'Asia/Kolkata', 'DD-MM-YYYY HH12:MI AM') AS created_at_ist
-                            FROM spare_part_notification_logs
-                            WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date >= %s
-                            ORDER BY id DESC
-                            LIMIT 100;
-                        """, (SPARE_PART_PORTAL_START_DATE,))
-                        logs = [dict(r) for r in cur.fetchall()]
-                finally:
-                    conn.close()
-            except Exception as log_err:
-                logging.warning(f"[SPARE_API] Could not fetch logs: {log_err}")
+        eta_items, stats, logs = _collect_spare_parts_data(force_refresh=refresh, log_limit=100)
 
         return jsonify({
             'success': True,
@@ -2617,6 +2624,303 @@ def api_spare_parts_eta_claims():
         })
     except Exception as e:
         logging.error(f"[SPARE_API] Error loading ETA claims: {e}", exc_info=True)
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/spare-parts/download-excel', methods=['GET'])
+@admin_required
+def api_spare_parts_download_excel():
+    """Export Notify Spare Parts report (active tab + companion sheet) as a styled Excel workbook."""
+    import xlsxwriter
+
+    try:
+        tab = (request.args.get('tab') or 'all').strip().lower()
+        if tab not in ('eta_date', 'notified', 'all', 'logs'):
+            tab = 'all'
+        q = (request.args.get('q') or '').strip().lower()
+
+        eta_items, stats, logs = _collect_spare_parts_data(force_refresh=False, log_limit=5000)
+
+        # Filter claims matching tab & search query
+        def _filter_claims(items, tab_key):
+            out = []
+            for c in items:
+                if tab_key == 'eta_date' and c['category'] != 'eta_date':
+                    continue
+                if tab_key == 'notified' and not c['notified']:
+                    continue
+                if q:
+                    hay = " ".join([
+                        str(c.get('claim_id', '')),
+                        str(c.get('sr_no', '')),
+                        str(c.get('customer_name', '')),
+                        str(c.get('mobile_no', '')),
+                        str(c.get('branch', '')),
+                        str(c.get('model', '')),
+                        str(c.get('remarks', '')),
+                        str(c.get('onsitego_status', '')),
+                    ]).lower()
+                    if q not in hay:
+                        continue
+                out.append(c)
+            return out
+
+        def _filter_logs(items):
+            if not q:
+                return items
+            out = []
+            for l in items:
+                hay = " ".join([
+                    str(l.get('claim_id', '')),
+                    str(l.get('customer_name', '')),
+                    str(l.get('mobile_number', '')),
+                    str(l.get('model', '')),
+                    str(l.get('eta_status', '')),
+                    str(l.get('trigger_mode', '')),
+                    str(l.get('delivery_status', '')),
+                    str(l.get('details', '')),
+                ]).lower()
+                if q in hay:
+                    out.append(l)
+            return out
+
+        claims_tab_key = 'all' if tab == 'logs' else tab
+        filtered_claims = _filter_claims(eta_items, claims_tab_key)
+        filtered_logs = _filter_logs(logs)
+
+        now_ist = get_ist_now()
+        date_str = now_ist.strftime('%d-%m-%Y')
+        generated_str = now_ist.strftime('%d-%m-%Y %I:%M %p IST')
+        start_str = SPARE_PART_PORTAL_START_DATE.strftime('%d-%m-%Y')
+
+        tab_meta = {
+            'eta_date': ('Ready (ETA Date)', 'Ready_ETA_Date'),
+            'notified': ('Notified Claims', 'Notified_Claims'),
+            'all':      ('All ETA Claims',  'All_ETA_Claims'),
+            'logs':     ('Notification Log', 'Notification_Log'),
+        }
+        active_label, file_suffix = tab_meta[tab]
+        claims_sheet_name = tab_meta[claims_tab_key][0]
+
+        output = io.BytesIO()
+        workbook = xlsxwriter.Workbook(output, {'in_memory': True})
+
+        # Shared styles
+        fmt_title = workbook.add_format({
+            'bold': True, 'font_size': 13, 'font_name': 'Calibri',
+            'bg_color': '#1E3A8A', 'font_color': '#FFFFFF',
+            'align': 'left', 'valign': 'vcenter', 'indent': 1,
+        })
+        fmt_subtitle = workbook.add_format({
+            'italic': True, 'font_size': 10, 'font_name': 'Calibri',
+            'bg_color': '#EFF6FF', 'font_color': '#1E40AF',
+            'align': 'left', 'valign': 'vcenter', 'indent': 1,
+            'bottom': 1, 'bottom_color': '#BFDBFE',
+        })
+        fmt_header = workbook.add_format({
+            'bold': True, 'font_size': 10, 'font_name': 'Calibri',
+            'bg_color': '#2563EB', 'font_color': '#FFFFFF',
+            'align': 'center', 'valign': 'vcenter', 'text_wrap': True,
+            'border': 1, 'border_color': '#1D4ED8',
+        })
+        fmt_cell = workbook.add_format({
+            'font_size': 10, 'font_name': 'Calibri',
+            'align': 'left', 'valign': 'vcenter', 'text_wrap': True,
+            'border': 1, 'border_color': '#E5E7EB',
+        })
+        fmt_cell_alt = workbook.add_format({
+            'font_size': 10, 'font_name': 'Calibri',
+            'bg_color': '#F9FAFB',
+            'align': 'left', 'valign': 'vcenter', 'text_wrap': True,
+            'border': 1, 'border_color': '#E5E7EB',
+        })
+        fmt_center = workbook.add_format({
+            'font_size': 10, 'font_name': 'Calibri',
+            'align': 'center', 'valign': 'vcenter',
+            'border': 1, 'border_color': '#E5E7EB',
+        })
+        fmt_center_alt = workbook.add_format({
+            'font_size': 10, 'font_name': 'Calibri',
+            'bg_color': '#F9FAFB',
+            'align': 'center', 'valign': 'vcenter',
+            'border': 1, 'border_color': '#E5E7EB',
+        })
+        fmt_claim_id = workbook.add_format({
+            'bold': True, 'font_size': 10, 'font_name': 'Calibri',
+            'font_color': '#1D4ED8',
+            'align': 'center', 'valign': 'vcenter',
+            'border': 1, 'border_color': '#E5E7EB',
+        })
+        fmt_claim_id_alt = workbook.add_format({
+            'bold': True, 'font_size': 10, 'font_name': 'Calibri',
+            'font_color': '#1D4ED8', 'bg_color': '#F9FAFB',
+            'align': 'center', 'valign': 'vcenter',
+            'border': 1, 'border_color': '#E5E7EB',
+        })
+        fmt_eta = workbook.add_format({
+            'bold': True, 'font_size': 10, 'font_name': 'Calibri',
+            'bg_color': '#DBEAFE', 'font_color': '#1E40AF',
+            'align': 'center', 'valign': 'vcenter',
+            'border': 1, 'border_color': '#E5E7EB',
+        })
+        fmt_green = workbook.add_format({
+            'bold': True, 'font_size': 10, 'font_name': 'Calibri',
+            'bg_color': '#D1FAE5', 'font_color': '#065F46',
+            'align': 'center', 'valign': 'vcenter',
+            'border': 1, 'border_color': '#E5E7EB',
+        })
+        fmt_blue = workbook.add_format({
+            'bold': True, 'font_size': 10, 'font_name': 'Calibri',
+            'bg_color': '#E0F2FE', 'font_color': '#0369A1',
+            'align': 'center', 'valign': 'vcenter',
+            'border': 1, 'border_color': '#E5E7EB',
+        })
+        fmt_red = workbook.add_format({
+            'bold': True, 'font_size': 10, 'font_name': 'Calibri',
+            'bg_color': '#FEE2E2', 'font_color': '#991B1B',
+            'align': 'center', 'valign': 'vcenter',
+            'border': 1, 'border_color': '#E5E7EB',
+        })
+        fmt_amber = workbook.add_format({
+            'bold': True, 'font_size': 10, 'font_name': 'Calibri',
+            'bg_color': '#FEF3C7', 'font_color': '#92400E',
+            'align': 'center', 'valign': 'vcenter',
+            'border': 1, 'border_color': '#E5E7EB',
+        })
+
+        def _write_logs_sheet():
+            ws = workbook.add_worksheet('Notification Log')
+            headers = [
+                'Sl. No', 'Time (IST)', 'Claim ID', 'Customer Name', 'Mobile',
+                'Product', 'ETA Status', 'Mode', 'Status', 'Details'
+            ]
+            widths = [8, 22, 18, 22, 15, 34, 16, 12, 12, 44]
+            for idx, w in enumerate(widths):
+                ws.set_column(idx, idx, w)
+
+            filter_note = f' | Search: "{q}"' if q else ''
+            ws.set_row(0, 26)
+            ws.set_row(1, 20)
+            ws.set_row(2, 24)
+            ws.merge_range(0, 0, 0, len(headers) - 1, 'OSG Spare Parts — Notification Log Report', fmt_title)
+            ws.merge_range(
+                1, 0, 1, len(headers) - 1,
+                f'Generated: {generated_str} | Records: {len(filtered_logs)} (since {start_str}){filter_note}',
+                fmt_subtitle,
+            )
+
+            for col_idx, h in enumerate(headers):
+                ws.write(2, col_idx, h, fmt_header)
+
+            for r_idx, l in enumerate(filtered_logs, start=3):
+                is_alt = (r_idx - 3) % 2 == 1
+                f_txt = fmt_cell_alt if is_alt else fmt_cell
+                f_ctr = fmt_center_alt if is_alt else fmt_center
+                f_cid = fmt_claim_id_alt if is_alt else fmt_claim_id
+
+                mode_val = str(l.get('trigger_mode') or '')
+                f_mode = fmt_green if mode_val.lower() == 'auto' else fmt_blue
+                st_val = str(l.get('delivery_status') or '').upper()
+                f_st = fmt_green if st_val == 'SENT' else fmt_red
+
+                ws.set_row(r_idx, 24)
+                ws.write_number(r_idx, 0, r_idx - 2, f_ctr)
+                ws.write_string(r_idx, 1, str(l.get('created_at_ist') or ''), f_ctr)
+                ws.write_string(r_idx, 2, str(l.get('claim_id') or ''), f_cid)
+                ws.write_string(r_idx, 3, str(l.get('customer_name') or ''), f_txt)
+                ws.write_string(r_idx, 4, str(l.get('mobile_number') or ''), f_ctr)
+                ws.write_string(r_idx, 5, str(l.get('model') or '-'), f_txt)
+                ws.write_string(r_idx, 6, str(l.get('eta_status') or '-'), fmt_eta)
+                ws.write_string(r_idx, 7, mode_val, f_mode)
+                ws.write_string(r_idx, 8, st_val, f_st)
+                ws.write_string(r_idx, 9, str(l.get('details') or ''), f_txt)
+
+            ws.freeze_panes(3, 0)
+            if filtered_logs:
+                ws.autofilter(2, 0, 2 + len(filtered_logs), len(headers) - 1)
+
+        def _write_claims_sheet():
+            ws = workbook.add_worksheet(claims_sheet_name[:31])
+            headers = [
+                'Sl. No', 'Claim ID', 'SR No', 'Submitted Date', 'Aging (Days)',
+                'Customer Name', 'Mobile', 'Branch', 'Product', 'Remarks',
+                'Onsitego Status', 'Notify Status', 'Mode', 'Notified At'
+            ]
+            widths = [8, 18, 16, 15, 13, 22, 15, 18, 32, 28, 16, 14, 12, 22]
+            for idx, w in enumerate(widths):
+                ws.set_column(idx, idx, w)
+
+            filter_note = f' | Search: "{q}"' if q else ''
+            ws.set_row(0, 26)
+            ws.set_row(1, 20)
+            ws.set_row(2, 24)
+            ws.merge_range(0, 0, 0, len(headers) - 1, f'OSG Spare Parts — {claims_sheet_name} Report', fmt_title)
+            ws.merge_range(
+                1, 0, 1, len(headers) - 1,
+                f"Generated: {generated_str} | Records: {len(filtered_claims)} | Ready: {stats['ready_eta_date']} · Notified: {stats['notified_total']} ({stats['notified_auto']} Auto, {stats['notified_manual']} Manual) · All ETA: {stats['all_eta']} (since {start_str}){filter_note}",
+                fmt_subtitle,
+            )
+
+            for col_idx, h in enumerate(headers):
+                ws.write(2, col_idx, h, fmt_header)
+
+            for r_idx, c in enumerate(filtered_claims, start=3):
+                is_alt = (r_idx - 3) % 2 == 1
+                f_txt = fmt_cell_alt if is_alt else fmt_cell
+                f_ctr = fmt_center_alt if is_alt else fmt_center
+                f_cid = fmt_claim_id_alt if is_alt else fmt_claim_id
+
+                if c['notified']:
+                    is_auto = (c.get('notified_mode') or '').lower() == 'auto'
+                    notify_label = 'Auto-Sent' if is_auto else 'Sent'
+                    f_notify = fmt_green if is_auto else fmt_blue
+                    mode_label = c.get('notified_mode') or ('Auto' if is_auto else 'Manual')
+                else:
+                    notify_label = 'Not Sent'
+                    f_notify = fmt_amber
+                    mode_label = '-'
+
+                ws.set_row(r_idx, 24)
+                ws.write_number(r_idx, 0, r_idx - 2, f_ctr)
+                ws.write_string(r_idx, 1, str(c.get('claim_id') or ''), f_cid)
+                ws.write_string(r_idx, 2, str(c.get('sr_no') or '-'), f_ctr)
+                ws.write_string(r_idx, 3, str(c.get('submitted_date') or ''), f_ctr)
+                ws.write_number(r_idx, 4, int(c.get('age_days') or 0), f_ctr)
+                ws.write_string(r_idx, 5, str(c.get('customer_name') or ''), f_txt)
+                ws.write_string(r_idx, 6, str(c.get('mobile_no') or ''), f_ctr)
+                ws.write_string(r_idx, 7, str(c.get('branch') or '-'), f_txt)
+                ws.write_string(r_idx, 8, str(c.get('model') or '-'), f_txt)
+                ws.write_string(r_idx, 9, str(c.get('remarks') or '-'), f_txt)
+                ws.write_string(r_idx, 10, str(c.get('onsitego_status') or ''), fmt_eta)
+                ws.write_string(r_idx, 11, notify_label, f_notify)
+                ws.write_string(r_idx, 12, str(mode_label), f_ctr)
+                ws.write_string(r_idx, 13, str(c.get('notified_at') or '-'), f_ctr)
+
+            ws.freeze_panes(3, 0)
+            if filtered_claims:
+                ws.autofilter(2, 0, 2 + len(filtered_claims), len(headers) - 1)
+
+        # Put the currently viewed tab as Sheet 1 so Excel opens straight to it,
+        # and include the companion tab as Sheet 2 for complete context.
+        if tab == 'logs':
+            _write_logs_sheet()
+            _write_claims_sheet()
+        else:
+            _write_claims_sheet()
+            _write_logs_sheet()
+
+        workbook.close()
+        output.seek(0)
+
+        filename = f"Spare_Parts_{file_suffix}_{date_str}.xlsx"
+        return send_file(
+            output,
+            mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            as_attachment=True,
+            download_name=filename,
+        )
+    except Exception as e:
+        logging.error(f"[SPARE_EXCEL] Error generating Excel report: {e}", exc_info=True)
         return jsonify({'success': False, 'message': str(e)}), 500
 
 
