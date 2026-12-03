@@ -5407,6 +5407,14 @@ def export_failed_whatsapp_report():
         headers={'Content-Disposition': f'attachment; filename={filename}'}
     )
 
+# Register Email Rejection Portal Blueprint (/email-rejection)
+try:
+    from services.email_rejection_bp import email_rej_bp
+    app.register_blueprint(email_rej_bp)
+    logging.info("[EMAIL_REJ] Registered Email Rejection Blueprint at /email-rejection")
+except Exception as _rej_err:
+    logging.error(f"[EMAIL_REJ] Failed to register Email Rejection Blueprint: {_rej_err}", exc_info=True)
+
 if __name__ == '__main__':
     port = int(os.environ.get("PORT", 3000))
     app.run(

@@ -10,3 +10,4 @@ flask-limiter
 python-dotenv
 flask-talisman
 psycopg2-binary
+python-dateutil

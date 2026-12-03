@@ -1,0 +1,637 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>myG Warranty Rejection Portal</title>
+  <link rel="icon" type="image/png" href="{{ url_for('email_rejection.static', filename='myg_logo.png') }}" />
+  <link rel="stylesheet" href="{{ url_for('email_rejection.static', filename='styles.css') }}?v=20261202v1" />
+</head>
+<body>
+
+<div class="app-shell">
+  <!-- ==================== DARK NAVY SIDEBAR ==================== -->
+  <aside class="sidebar">
+    <!-- Subtle Luminous Orange Wave Accent (matches reference image) -->
+    <svg class="sidebar-wave" viewBox="0 0 240 240" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <linearGradient id="mygWaveFill" x1="0%" y1="100%" x2="100%" y2="0%">
+          <stop offset="0%" stop-color="#F45B12" stop-opacity="0.72" />
+          <stop offset="55%" stop-color="#FF7A2F" stop-opacity="0.28" />
+          <stop offset="100%" stop-color="#F45B12" stop-opacity="0" />
+        </linearGradient>
+        <linearGradient id="mygWaveStroke" x1="0%" y1="100%" x2="100%" y2="20%">
+          <stop offset="0%" stop-color="#FF8C42" stop-opacity="0.88" />
+          <stop offset="65%" stop-color="#F45B12" stop-opacity="0.45" />
+          <stop offset="100%" stop-color="#F45B12" stop-opacity="0" />
+        </linearGradient>
+      </defs>
+      <path d="M-20,210 C45,155 125,155 250,82 L250,240 L-20,240 Z" fill="url(#mygWaveFill)" />
+      <path d="M-20,192 C52,144 135,148 250,70" fill="none" stroke="url(#mygWaveStroke)" stroke-width="2" />
+      <path d="M-20,218 C64,162 145,172 250,104" fill="none" stroke="url(#mygWaveStroke)" stroke-width="1.4" opacity="0.7" />
+      <path d="M-10,236 C78,185 158,194 250,132" fill="none" stroke="url(#mygWaveStroke)" stroke-width="1" opacity="0.45" />
+    </svg>
+
+    <div class="sidebar-brand">
+      <img src="{{ url_for('email_rejection.static', filename='myg_logo.png') }}" alt="myG" class="sidebar-logo" />
+      <div>
+        <div class="sidebar-brand-name"><span>myG</span> Portal</div>
+        <div class="sidebar-brand-sub">Warranty Rejections</div>
+      </div>
+    </div>
+
+    <a href="{{ url_for('dashboard') }}" class="back-portal-link" title="Return to OSG myG Portal Dashboard">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+      Back to OSG Portal
+    </a>
+
+    <nav class="sidebar-nav" aria-label="Main Navigation">
+      <button class="nav-item active" data-tab="queue" onclick="switchTab('queue')">
+        <span class="nav-item-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 3v18h18"/><rect x="7" y="12" width="3" height="6" rx="0.5"/><rect x="12" y="8" width="3" height="10" rx="0.5"/><rect x="17" y="14" width="3" height="4" rx="0.5"/></svg>
+          Claims Queue
+        </span>
+        <span class="nav-badge" id="navReadyBadge">0</span>
+      </button>
+
+      <button class="nav-item" data-tab="reports" onclick="switchTab('reports')">
+        <span class="nav-item-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M18 20V10"/><path d="M12 20V4"/><path d="M6 20v-6"/><path d="M3 20h18"/></svg>
+          Reports
+        </span>
+      </button>
+
+      <button class="nav-item" data-tab="audit" onclick="switchTab('audit')">
+        <span class="nav-item-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+          Audit Log
+        </span>
+      </button>
+
+      <div class="nav-sep"></div>
+
+      <button class="nav-item" data-tab="branches" onclick="switchTab('branches')">
+        <span class="nav-item-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 9l2-5h14l2 5"/><path d="M5 9v11h14V9"/><path d="M9 20v-6h6v6"/></svg>
+          Branches
+        </span>
+      </button>
+
+      <button class="nav-item" data-tab="templates" onclick="switchTab('templates')">
+        <span class="nav-item-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8"/><path d="M8 17h5"/></svg>
+          Templates
+        </span>
+      </button>
+
+      <button class="nav-item" onclick="openSettings()">
+        <span class="nav-item-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          Settings
+        </span>
+      </button>
+    </nav>
+
+    <div class="sidebar-footer">
+      <div class="user-row">
+        <div class="user-meta">
+          <div class="user-avatar">{{ user.username[:1] }}</div>
+          <div class="user-info">
+            <div class="user-name">{{ user.username }}</div>
+            <div class="user-role">{{ user.role }}</div>
+          </div>
+        </div>
+        <div class="user-actions">
+          <button class="icon-btn" id="themeBtn" onclick="toggleTheme()" title="Toggle Dark Mode">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          </button>
+          <a href="{{ url_for('logout') }}" class="icon-btn" title="Sign out">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg>
+          </a>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ==================== MAIN WORKSPACE ==================== -->
+  <div class="workspace">
+    <header class="topbar">
+      <div class="page-heading-wrap">
+        <!-- Solid Orange Clipboard + Shield Icon (matches reference image) -->
+        <div class="page-title-icon" aria-hidden="true">
+          <svg viewBox="0 0 48 48" fill="none">
+            <rect x="6" y="8" width="26" height="33" rx="5" fill="#F45B12" />
+            <rect x="13" y="4" width="12" height="7" rx="3" fill="#FF853E" />
+            <rect x="12" y="17" width="14" height="2.6" rx="1.3" fill="#FFFFFF" />
+            <rect x="12" y="23" width="12" height="2.6" rx="1.3" fill="#FFFFFF" />
+            <rect x="12" y="29" width="8" height="2.6" rx="1.3" fill="#FFFFFF" />
+            <path d="M33 21L42 24.5V31.5C42 36.8 38.2 41 33 42.8C27.8 41 24 36.8 24 31.5V24.5L33 21Z" fill="#E64F0C" stroke="#F4F6FA" stroke-width="2.2" />
+            <path d="M29.6 31.6L32 34L36.8 29" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </div>
+        <div class="page-heading">
+          <h1 id="pageTitle">Claims Queue</h1>
+          <div class="page-sync-meta" id="lastSyncLabel">Syncing sheet...</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button class="btn-secondary btn-sm" id="syncBtn" onclick="syncNow()">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          Sync
+        </button>
+
+        <button class="btn-send btn-sm can-mutate" id="sendAllBtn" onclick="openSendAllConfirm()">
+          <svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M21.8 2.2a1 1 0 0 0-1.04-.24L2.68 8.75a1 1 0 0 0 .06 1.89l6.72 2.24 2.24 6.72a1 1 0 0 0 .93.68h.03a1 1 0 0 0 .93-.62l6.79-18.08a1 1 0 0 0-.58-1.38zM10.8 11.78L5.98 10.17l11.2-4.2-6.38 5.81zm1.42 1.42l5.81-6.38-4.2 11.2-1.61-4.82z"/></svg>
+          <span id="sendAllLabel">Send Ready Emails</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="content">
+      <div id="errorBanner" class="banner banner-error" style="display:none;"></div>
+
+      <div id="setupPrompt" class="banner banner-info" style="display:none;">
+        <span><strong>Gmail not connected yet.</strong> Add your Gmail Relay URL in Settings to send emails directly from <code>adeed.krishna@myg.in</code>.</span>
+        <button class="btn-secondary btn-xs" onclick="openSettings()">Connect Gmail</button>
+      </div>
+
+      <div id="sendProgressWrap" class="progress-wrap">
+        <div class="progress-header">
+          <span id="sendProgressLabel">Sending emails...</span>
+          <span id="sendProgressCount">0 / 0</span>
+        </div>
+        <div class="progress-track"><div class="progress-fill" id="sendProgressFill"></div></div>
+      </div>
+
+      <!-- ===================== TAB 1: CLAIMS QUEUE ===================== -->
+      <section id="tab-queue" class="tab-pane active">
+        <!-- Six Interactive Summary Cards (Exact Reference Icons & Layout) -->
+        <div class="summary-cards-grid">
+          <button type="button" class="summary-card active" id="pill-all" onclick="setStatusFilter('all')">
+            <span class="summary-icon si-all">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/></svg>
+            </span>
+            <span class="summary-body">
+              <div class="summary-label">All Cases</div>
+              <div class="summary-value" id="countAll">0</div>
+            </span>
+          </button>
+
+          <button type="button" class="summary-card" id="pill-ready" onclick="setStatusFilter('ready')">
+            <span class="summary-icon si-ready">
+              <svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="10" fill="currentColor"/><path d="M8 12.5L10.8 15.2L16.4 9.4" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </span>
+            <span class="summary-body">
+              <div class="summary-label">Ready</div>
+              <div class="summary-value" id="countReady">0</div>
+            </span>
+          </button>
+
+          <button type="button" class="summary-card" id="pill-waiting" onclick="setStatusFilter('waiting')">
+            <span class="summary-icon si-waiting">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><polyline points="12 7 12 12 15.5 14"/></svg>
+            </span>
+            <span class="summary-body">
+              <div class="summary-label">Waiting</div>
+              <div class="summary-value" id="countWaiting">0</div>
+            </span>
+          </button>
+
+          <button type="button" class="summary-card" id="pill-sent" onclick="setStatusFilter('sent')">
+            <span class="summary-icon si-sent">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+            </span>
+            <span class="summary-body">
+              <div class="summary-label">Sent</div>
+              <div class="summary-value" id="countSent">0</div>
+            </span>
+          </button>
+
+          <button type="button" class="summary-card" id="pill-failed" onclick="setStatusFilter('failed')">
+            <span class="summary-icon si-failed">
+              <svg viewBox="0 0 24 24" fill="none"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" fill="currentColor"/><line x1="12" y1="9" x2="12" y2="13.5" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"/><circle cx="12" cy="17" r="1.2" fill="#FFFFFF"/></svg>
+            </span>
+            <span class="summary-body">
+              <div class="summary-label">Failed</div>
+              <div class="summary-value" id="countFailed">0</div>
+            </span>
+          </button>
+
+          <button type="button" class="summary-card" id="pill-skipped" onclick="setStatusFilter('skipped')">
+            <span class="summary-icon si-skipped">
+              <svg viewBox="0 0 24 24" fill="currentColor"><polygon points="12.5 18 20.5 12 12.5 6 12.5 18"/><polygon points="3.5 18 11.5 12 3.5 6 3.5 18"/></svg>
+            </span>
+            <span class="summary-body">
+              <div class="summary-label">Skipped</div>
+              <div class="summary-value" id="countSkipped">0</div>
+            </span>
+          </button>
+        </div>
+
+        <!-- Unified Claims Card: Single-Row Toolbar + Table + Modern Pagination -->
+        <div class="queue-card">
+          <div class="queue-controls">
+            <div class="toolbar-left">
+              <div class="search-wrap">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+                <input type="text" id="searchInput" name="claim_filter_q" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-form-type="other" readonly onfocus="this.removeAttribute('readonly')" class="search-input" placeholder="Search by Customer Name, OSID, SR No..." oninput="onFilterChange()" />
+              </div>
+
+              <span class="toolbar-divider" aria-hidden="true"></span>
+
+              <div class="select-wrap">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
+                <select id="statusSelect" class="select-pill" aria-label="Filter by Status" onchange="setStatusFilter(this.value)">
+                  <option value="all">All Status</option>
+                  <option value="ready">Ready</option>
+                  <option value="waiting">Waiting</option>
+                  <option value="sent">Sent</option>
+                  <option value="failed">Failed</option>
+                  <option value="skipped">Skipped</option>
+                </select>
+              </div>
+
+              <div class="select-wrap">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l2-5h14l2 5"/><path d="M5 9v11h14V9"/><path d="M9 20v-6h6v6"/></svg>
+                <select id="branchFilter" class="select-pill" aria-label="Filter by Branch" onchange="onFilterChange()">
+                  <option value="">All Branches</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="toolbar-right">
+              <!-- Filters Popover (Category + Date Range) -->
+              <div class="popover-anchor">
+                <button class="btn-secondary toolbar-btn" onclick="togglePopover('filtersPopover', event)">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+                  Filters
+                  <span class="filter-active-dot" id="filterDot"></span>
+                </button>
+                <div class="popover-panel" id="filtersPopover" onclick="event.stopPropagation()">
+                  <div class="field">
+                    <label>Rejection Category</label>
+                    <select id="categoryFilter" onchange="onFilterChange()"><option value="">All Reasons</option></select>
+                  </div>
+                  <div class="form-grid">
+                    <div class="field"><label>From Date</label><input type="date" id="dateFrom" onchange="onFilterChange()" /></div>
+                    <div class="field"><label>To Date</label><input type="date" id="dateTo" onchange="onFilterChange()" /></div>
+                  </div>
+                  <div class="popover-actions">
+                    <button class="btn-ghost btn-xs" onclick="clearFilters()">Reset All</button>
+                    <button class="btn-secondary btn-xs" onclick="closePopovers()">Done</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- More Actions Popover -->
+              <div class="popover-anchor">
+                <button class="btn-secondary toolbar-btn" onclick="togglePopover('morePopover', event)" title="More actions">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg>
+                  More
+                </button>
+                <div class="popover-panel popover-menu" id="morePopover" onclick="event.stopPropagation()">
+                  <button class="menu-btn can-mutate" onclick="toggleAutoModeFromMenu(); closePopovers();">
+                    <span id="menuAutoLabel">Switch to Auto-Send Mode</span>
+                  </button>
+                  <button class="menu-btn can-mutate" onclick="markHistorical(); closePopovers();">Mark unsent as historical</button>
+                  <div class="menu-sep"></div>
+                  <button class="menu-btn" onclick="exportFiltered('csv'); closePopovers();">Export filtered as CSV</button>
+                  <button class="menu-btn" onclick="exportFiltered('xlsx'); closePopovers();">Export filtered as Excel</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Bulk Checkbox Selection Bar -->
+          <div class="bulk-bar" id="bulkBar">
+            <span id="bulkCountLabel">0 selected</span>
+            <div class="bulk-actions">
+              <button class="btn-send btn-xs can-mutate" onclick="openBulkSendConfirm()">Send Selected</button>
+              <button class="btn-secondary btn-xs can-mutate" onclick="bulkSkipSelected()">Skip Selected</button>
+              <button class="btn-ghost btn-xs" onclick="clearSelection()">Cancel</button>
+            </div>
+          </div>
+
+          <!-- Claims Table -->
+          <div class="table-scroll table-scroll-sticky">
+            <table class="responsive-table claims-table">
+              <thead>
+                <tr>
+                  <th class="col-select"><input type="checkbox" id="chkSelectAll" onchange="toggleSelectAll(this.checked)" /></th>
+                  <th class="col-customer sortable" onclick="toggleSort('customer_name')">Customer &amp; Branch <span id="sort-customer_name"></span></th>
+                  <th class="col-osid sortable" onclick="toggleSort('osid')">OSID &amp; SR <span id="sort-osid"></span></th>
+                  <th class="col-reason sortable" onclick="toggleSort('category')">Rejection Reason <span id="sort-category"></span></th>
+                  <th class="col-status sortable" onclick="toggleSort('state')">Status <span id="sort-state"></span></th>
+                  <th class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="claimsBody">
+                <tr><td colspan="6" style="text-align:center;padding:44px;color:var(--muted);">Loading claims...</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- Modern Numbered Pagination -->
+          <div class="pager">
+            <div class="pager-left">
+              <span id="pagerInfo">Showing 0 of 0 claims</span>
+              <select id="pageSizeSelect" class="ctrl-select ctrl-select-sm" aria-label="Rows per page" onchange="changePageSize(this.value)">
+                <option value="25">25 rows</option>
+                <option value="50">50 rows</option>
+                <option value="100">100 rows</option>
+              </select>
+            </div>
+
+            <div class="pager-nav" aria-label="Pagination">
+              <button class="page-btn" id="btnPrevPage" onclick="goPage(-1)" title="Previous page" aria-label="Previous page">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg>
+              </button>
+              <span class="pager-numbers" id="pagerNumbers"></span>
+              <span class="sr-only" id="pagerPageNum">1 / 1</span>
+              <button class="page-btn" id="btnNextPage" onclick="goPage(1)" title="Next page" aria-label="Next page">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================== TAB 2: REPORTS ===================== -->
+      <section id="tab-reports" class="tab-pane">
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">Total Rejections</div>
+            <div class="kpi-value" id="repTotal">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Avg Turnaround Time</div>
+            <div class="kpi-value kpi-value-accent" id="repAvgTime">&mdash;</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Top Branch</div>
+            <div class="kpi-value kpi-value-compact" id="repTopBranch">&mdash;</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Top Reason</div>
+            <div class="kpi-value kpi-value-compact" id="repTopReason">&mdash;</div>
+          </div>
+        </div>
+        <div class="reports-grid">
+          <div class="panel"><div class="panel-header"><h3>By Branch</h3></div><div id="repByBranch"></div></div>
+          <div class="panel"><div class="panel-header"><h3>By Reason Category</h3></div><div id="repByCategory"></div></div>
+          <div class="panel"><div class="panel-header"><h3>Weekly Trend</h3></div><div id="repByWeek"></div></div>
+        </div>
+      </section>
+
+      <!-- ===================== TAB 3: AUDIT LOG ===================== -->
+      <section id="tab-audit" class="tab-pane">
+        <div class="panel panel-table">
+          <div class="panel-header">
+            <h3>Sent &amp; Failed History</h3>
+            <div class="panel-toolbar">
+              <div class="search-wrap">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+                <input type="text" id="auditSearch" name="audit_filter_q" autocomplete="off" spellcheck="false" data-lpignore="true" readonly onfocus="this.removeAttribute('readonly')" class="search-input" style="width:235px;height:36px;" placeholder="Search customer, mobile, branch..." oninput="loadAuditLogs()" />
+              </div>
+              <input type="date" id="auditDateFrom" title="From Date" class="ctrl-input" onchange="loadAuditLogs()" />
+              <span class="date-sep">to</span>
+              <input type="date" id="auditDateTo" title="To Date" class="ctrl-input" onchange="loadAuditLogs()" />
+              <select id="auditStatusFilter" class="ctrl-select" onchange="loadAuditLogs()">
+                <option value="">All Status</option>
+                <option value="sent">Sent</option>
+                <option value="failed">Failed</option>
+              </select>
+              <button class="btn-ghost btn-sm" onclick="clearAuditFilters()">Clear</button>
+              <button class="btn-secondary btn-sm" onclick="loadAuditLogs()">Refresh</button>
+            </div>
+          </div>
+          <div class="table-scroll table-scroll-sticky">
+            <table>
+              <thead>
+                <tr><th>Sent Time</th><th>Settled Date</th><th>Status</th><th>Customer &amp; Mobile</th><th>Branch</th><th>Recipients</th><th>Sent By</th></tr>
+              </thead>
+              <tbody id="auditBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================== TAB 4: BRANCHES ===================== -->
+      <section id="tab-branches" class="tab-pane">
+        <div class="panel panel-table">
+          <div class="panel-header">
+            <h3>Branch &rarr; Email Directory</h3>
+            <div class="panel-toolbar">
+              <div class="search-wrap">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+                <input type="text" id="branchSearch" name="branch_filter_q" autocomplete="off" spellcheck="false" data-lpignore="true" readonly onfocus="this.removeAttribute('readonly')" class="search-input" style="width:240px;height:36px;" placeholder="Search branches, RBM, BDM..." oninput="renderBranchesTable()" />
+              </div>
+              <button class="btn-send btn-sm admin-only" onclick="openBranchModal(null)">+ Add Branch</button>
+            </div>
+          </div>
+          <div class="table-scroll table-scroll-sticky">
+            <table>
+              <thead>
+                <tr><th>Branch</th><th>Type</th><th>Store TO Emails</th><th>RBM (CC)</th><th>BDM (CC)</th><th class="admin-only" style="text-align:right;">Actions</th></tr>
+              </thead>
+              <tbody id="branchesBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================== TAB 5: TEMPLATES & RULES ===================== -->
+      <section id="tab-templates" class="tab-pane">
+        <div class="reports-grid">
+          <div class="panel">
+            <div class="panel-header"><h3>Email Template</h3></div>
+            <div class="field">
+              <label>Subject</label>
+              <input type="text" id="tplSubject" />
+            </div>
+            <div class="field">
+              <label>Body</label>
+              <textarea id="tplBody" rows="12"></textarea>
+              <small>Placeholders: <code>{customer}</code> <code>{claim_id}</code> <code>{sr_no}</code> <code>{osid}</code> <code>{remarks}</code> <code>{branch}</code> <code>{mobile}</code> <code>{model}</code> <code>{serial}</code> <code>{claim_link}</code></small>
+            </div>
+            <div class="field">
+              <label>OSG Portal Claim Link (Optional)</label>
+              <input type="text" id="tplClaimLink" placeholder="https://.../claims/{claim_id}" />
+            </div>
+            <button class="btn-send btn-sm admin-only" onclick="saveTemplatesAndRules()">Save Changes</button>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header"><h3>Category Extra CC Rules</h3></div>
+            <div id="categoryRulesList"></div>
+            <button class="btn-send btn-sm admin-only" style="margin-top:8px;" onclick="saveTemplatesAndRules()">Save Rules</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== CONFIRM SEND MODAL ===================== -->
+<div class="modal-backdrop" id="confirmModal">
+  <div class="modal modal-sm">
+    <div class="modal-header">
+      <h3 id="confirmTitle">Confirm Send</h3>
+      <button class="icon-btn" onclick="closeConfirm()">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div id="confirmModeAlert" class="banner banner-info" style="display:none;margin-bottom:10px;"></div>
+      <div id="confirmSubtitle" style="font-size:14px;font-weight:600;"></div>
+      <div class="confirm-list" id="confirmList"></div>
+      <div style="font-size:12px;color:var(--muted);margin-top:12px;">You will have a 10-second <strong>Undo</strong> window after confirming.</div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn-secondary" onclick="closeConfirm()">Cancel</button>
+      <button class="btn-send" onclick="executeConfirmedSend()">Confirm &amp; Send</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== PREVIEW & EDIT MODAL ===================== -->
+<div class="modal-backdrop" id="previewModal">
+  <div class="modal">
+    <div class="modal-header">
+      <h3>Preview &amp; Edit Email</h3>
+      <button class="icon-btn" onclick="closePreview()">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div id="previewWarnings" class="banner banner-error" style="display:none;"></div>
+      <div id="previewMetaStrip" style="font-size:12px;color:var(--muted);margin-bottom:14px;"></div>
+      <div class="field"><label>Subject</label><input type="text" id="prevSubjectInput" /></div>
+      <div class="form-grid">
+        <div class="field"><label>To (Store)</label><input type="text" id="prevToInput" /></div>
+        <div class="field"><label>CC (RBM, BDM &amp; Team)</label><input type="text" id="prevCcInput" /></div>
+      </div>
+      <div class="field">
+        <label>Reason for Rejection</label>
+        <textarea id="prevReasonInput" rows="3" oninput="refreshPreviewReason()"></textarea>
+        <small id="prevRawRemarks"></small>
+      </div>
+
+      <!-- Image Attachments (Highlighted for Physical Damage) -->
+      <div class="attach-box" id="previewAttachBox">
+        <div class="attach-header">
+          <div class="attach-title-wrap">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+            <span>Image Attachments</span>
+            <span class="attach-count-pill" id="previewAttachCount">0</span>
+          </div>
+          <button type="button" class="btn-secondary btn-xs can-mutate" onclick="document.getElementById('previewFileInput').click()">+ Add Image(s)</button>
+        </div>
+
+        <div id="previewPhotoAlert" class="attach-physical-alert" style="display:none;">
+          <strong>Physical Damage Claim:</strong> Attach damage photo(s) below so they are included with the rejection email.
+        </div>
+
+        <div class="attach-dropzone can-mutate" id="previewDropzone" onclick="document.getElementById('previewFileInput').click()">
+          <input type="file" id="previewFileInput" accept="image/*" multiple hidden onchange="uploadPreviewFiles(this.files); this.value='';" />
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+          <div><strong>Click to choose image(s)</strong>, drag &amp; drop here, or press <code>Ctrl + V</code> to paste</div>
+          <div class="attach-hint">JPG, PNG, WEBP, GIF &middot; Up to 8 MB per image (max 10 images)</div>
+        </div>
+
+        <div class="attach-grid" id="previewAttachmentsGrid"></div>
+      </div>
+
+      <div style="font-size:12px;font-weight:600;color:var(--muted);margin-bottom:6px;">Live Email Preview</div>
+      <div class="email-preview-box" id="prevHtml"></div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn-secondary" onclick="closePreview()">Cancel</button>
+      <button class="btn-send can-mutate" onclick="sendFromPreview()">Send Email</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== BRANCH MODAL ===================== -->
+<div class="modal-backdrop" id="branchModal">
+  <div class="modal modal-sm">
+    <div class="modal-header">
+      <h3 id="branchModalTitle">Branch Mapping</h3>
+      <button class="icon-btn" onclick="closeBranchModal()">&times;</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="b_orig_name" />
+      <div class="form-grid">
+        <div class="field"><label>Branch Name</label><input type="text" id="b_branch_name" placeholder="MANNARKAD FUTURE" /></div>
+        <div class="field"><label>Primary Store Email</label><input type="text" id="b_email" /></div>
+        <div class="field"><label>Service Coordinator (Future)</label><input type="text" id="b_sc_email" /></div>
+        <div class="field"><label>ABM Ops Email (Future)</label><input type="text" id="b_abm_email" /></div>
+        <div class="field"><label>RBM Name</label><input type="text" id="b_rbm" /></div>
+        <div class="field"><label>RBM Email (CC)</label><input type="text" id="b_rbm_email" /></div>
+        <div class="field"><label>BDM Name</label><input type="text" id="b_bdm" /></div>
+        <div class="field"><label>BDM Email (CC)</label><input type="text" id="b_bdm_email" /></div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn-secondary" onclick="closeBranchModal()">Cancel</button>
+      <button class="btn-send" onclick="saveBranch()">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== SETTINGS MODAL ===================== -->
+<div class="modal-backdrop" id="settingsModal">
+  <div class="modal">
+    <div class="modal-header">
+      <h3>Settings</h3>
+      <button class="icon-btn" onclick="closeSettings()">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-section">
+        <h4>Gmail Sender</h4>
+        <div class="field">
+          <label>Standalone Gmail Relay URL (No App Password Needed)</label>
+          <div class="relay-actions">
+            <button type="button" class="btn-secondary btn-xs" onclick="copyRelayCode()">Copy Relay Script</button>
+            <a href="https://script.google.com/home" target="_blank" style="text-decoration:none;"><button type="button" class="btn-secondary btn-xs">Open script.google.com</button></a>
+            <button type="button" class="btn-secondary btn-xs" onclick="testSmtp()">Send Test Mail</button>
+          </div>
+          <input type="text" id="s_gmail_relay_url" placeholder="https://script.google.com/macros/s/.../exec" />
+          <small>For <strong>image attachments</strong> (Physical Damage photos): click <strong>Copy Relay Script</strong>, replace the code at script.google.com, then go to <strong>Deploy &rarr; Manage deployments &rarr; Edit &rarr; Version: New version &rarr; Deploy</strong>.</small>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label>Sender Email</label><input type="text" id="s_sender_email" /></div>
+          <div class="field"><label>Display Name</label><input type="text" id="s_sender_name" /></div>
+          <div class="field"><label>SMTP Password (.env)</label><div id="envPwdBadge" class="env-badge"></div></div>
+        </div>
+      </div>
+
+      <div class="form-section">
+        <h4>Sheets, Cutoff &amp; Automation</h4>
+        <div class="form-grid">
+          <div class="field"><label>Main Google Sheet URL</label><input type="text" id="s_main_sheet_url" /></div>
+          <div class="field"><label>Details Sheet URL (Optional)</label><input type="text" id="s_details_sheet_url" /></div>
+          <div class="field"><label>Fixed CC Emails</label><input type="text" id="s_always_cc_emails" /></div>
+          <div class="field"><label>Include Claims From Date</label><input type="date" id="s_min_submitted_date" /></div>
+          <div class="field"><label>Auto-Sync Interval (mins)</label><input type="number" id="s_auto_sync_interval_minutes" min="1" max="60" /></div>
+          <div class="field"><label>Undo Delay (seconds)</label><input type="number" id="s_undo_delay_seconds" min="3" max="30" /></div>
+        </div>
+      </div>
+
+      <div class="form-section admin-only">
+        <h4>Portal Integration &amp; Storage</h4>
+        <div style="font-size:12.5px;color:var(--muted);line-height:1.6;">
+          <strong>Unified Login:</strong> Uses your OSG myG Portal Admin session (no separate password).<br>
+          <strong>Hybrid Sync:</strong> Reads live data from Google Sheets and enriches/pulls from PostgreSQL (<code>claims</code> + <code>osid_data</code>).<br>
+          <strong>Persistent Storage:</strong> Settings, sent history, audit logs, branch directory, and image attachments are stored in DigitalOcean PostgreSQL.
+        </div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn-secondary" onclick="closeSettings()">Close</button>
+      <button class="btn-send admin-only" onclick="saveSettings()">Save Settings</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast-container" id="toastContainer"></div>
+<script src="{{ url_for('email_rejection.static', filename='app.js') }}?v=20261202v1"></script>
+</body>
+</html>

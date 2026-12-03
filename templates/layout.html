@@ -77,6 +77,10 @@
                     class="nav-item {% if request.endpoint == 'notify_spare_parts_page' %}active{% endif %}">
                     <i class="ri-notification-3-line"></i> Notify Spare Parts
                 </a>
+                <a href="{{ url_for('email_rejection.index') }}"
+                    class="nav-item {% if request.blueprint == 'email_rejection' %}active{% endif %}">
+                    <i class="ri-mail-close-line"></i> Email Rejection
+                </a>
                 {% endif %}
             </nav>
 

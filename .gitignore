@@ -14,6 +14,7 @@ uploads/
 cache.pkl
 
 # Temp and test files — not for production
+email rej/
 temp_status.html
 test2.py
 test_whatsapp.py
