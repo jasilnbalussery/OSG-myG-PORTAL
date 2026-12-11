@@ -1491,6 +1491,16 @@ def submit_claim():
             if web_app_url:
                 import threading, requests
                 def _push_to_sheet(url, data):
+                    import html as _html
+                    def _sheet_plain_id(val):
+                        if val is None:
+                            return None
+                        s = _html.unescape(str(val)).strip().lstrip("'")
+                        # Force plain text in Google Sheets for 11+ digit numeric Serial/OSID (prevents 2.21E+15)
+                        if s.isdigit() and len(s) >= 11:
+                            return "'" + s
+                        return s
+
                     # Column names MUST match the actual Google Sheet headers exactly
                     sheet_payload = {
                         "Claim ID":       data.get("Claim ID"),
@@ -1501,8 +1511,8 @@ def submit_claim():
                         "Product":        data.get("Product"),
                         "Issue":          data.get("Issue"),
                         "Status":         data.get("Status"),
-                        "OSID":           data.get("OSID"),
-                        "Serial Number":  data.get("Serial Number"),
+                        "OSID":           _sheet_plain_id(data.get("OSID")),
+                        "Serial Number":  _sheet_plain_id(data.get("Serial Number")),
                         "Invoice Number": data.get("Invoice Number"),
                     }
                     # Remove None values
