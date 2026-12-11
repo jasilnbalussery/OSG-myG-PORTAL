@@ -5409,7 +5409,8 @@ def export_failed_whatsapp_report():
 
 # Register Email Rejection Portal Blueprint (/email-rejection)
 try:
-    from services.email_rejection_bp import email_rej_bp
+    from services.email_rejection_bp import email_rej_bp, register_cache_invalidator
+    register_cache_invalidator(invalidate_cache)
     app.register_blueprint(email_rej_bp)
     logging.info("[EMAIL_REJ] Registered Email Rejection Blueprint at /email-rejection")
 except Exception as _rej_err:

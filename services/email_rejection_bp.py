@@ -56,9 +56,17 @@ from flask import (
 )
 from werkzeug.utils import secure_filename
 
-from services.pg_sync import _get_connection, fetch_claims_from_postgres
+from services.pg_sync import _get_connection, fetch_claims_from_postgres, upsert_claim_to_postgres
 
 logger = logging.getLogger(__name__)
+
+_portal_cache_invalidator = None
+
+
+def register_cache_invalidator(fn):
+    """Allow the main OG Portal app to register its CLAIMS_CACHE invalidator without circular imports."""
+    global _portal_cache_invalidator
+    _portal_cache_invalidator = fn
 
 SERVICE_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE_DIR = os.path.abspath(os.path.join(SERVICE_DIR, ".."))
@@ -1563,6 +1571,186 @@ def send_email_transport(
 
 
 # ============================================================================
+# POST-SEND SYNC: UPDATE OG PORTAL (SETTLED DATE + REJECTED) & SHEET (CLOSED)
+# ============================================================================
+
+SHEET_UPDATE_CUTOFF_DATE = date(2026, 7, 9)
+
+
+def _sync_portal_and_sheet_after_rejection(claim: dict, sent_to: list[str], sent_by: str = "") -> dict:
+    """
+    After a rejection email is successfully sent:
+      1. Set `Claim Settled Date` in OG Portal (PostgreSQL `claims`) to Google Sheet Column J (`DATE`),
+         set `Status` -> `Rejected`, `Complete (Yes/No)` -> `Yes`, and log a note in `Follow Up - Notes`.
+      2. Invalidate OG Portal's in-memory claims cache so the update shows immediately.
+      3. Update Google Sheet Column L (`STATUS`) -> `CLOSED` and Column AC (`Status`) -> `Rejected`
+         via the existing Apps Script Web App (`WEB_APP_URL`).
+    Never raises — failures are returned cleanly so an already-sent email is never marked failed.
+    """
+    rej_dt = parse_sheet_date(claim.get("rejection_date") or "")
+    settled_date_iso = rej_dt.isoformat() if rej_dt else _ist_today().isoformat()
+
+    raw_cid = str(claim.get("claim_id") or "").strip()
+    if raw_cid.lower().startswith("#error"):
+        raw_cid = ""
+    raw_sr = str(claim.get("sr_no") or "").strip()
+    if raw_sr.upper() == "N/A":
+        raw_sr = ""
+
+    portal_updated = False
+    portal_detail = ""
+    sheet_updated = False
+    sheet_detail = ""
+
+    target_claim_id = raw_cid
+    effective_sr = raw_sr
+    existing_sub_date = parse_sheet_date(claim.get("submitted_date") or "")
+    existing_notes = ""
+    found_in_pg = False
+
+    # 1. Resolve matching claim in PostgreSQL `claims` and update Settled Date + Status = Rejected
+    try:
+        conn = _get_connection()
+        try:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                row = None
+                if raw_cid:
+                    cur.execute(
+                        """
+                        SELECT claim_id, sr_no, date, follow_up_notes
+                        FROM claims
+                        WHERE claim_id = %s
+                        LIMIT 1;
+                        """,
+                        (raw_cid,),
+                    )
+                    row = cur.fetchone()
+                if not row and raw_sr:
+                    cur.execute(
+                        """
+                        SELECT claim_id, sr_no, date, follow_up_notes
+                        FROM claims
+                        WHERE TRIM(COALESCE(sr_no, '')) = %s
+                        ORDER BY synced_at DESC
+                        LIMIT 1;
+                        """,
+                        (raw_sr,),
+                    )
+                    row = cur.fetchone()
+                if row:
+                    found_in_pg = True
+                    target_claim_id = _clean_pg_val(row.get("claim_id")) or target_claim_id
+                    effective_sr = _clean_pg_val(row.get("sr_no")) or effective_sr
+                    existing_notes = _clean_pg_val(row.get("follow_up_notes"))
+                    db_dt = parse_sheet_date(_clean_pg_val(row.get("date")))
+                    if db_dt:
+                        existing_sub_date = db_dt
+        finally:
+            conn.close()
+
+        if found_in_pg and target_claim_id:
+            ts_note = _ist_now().strftime("%d-%m-%Y %I:%M %p")
+            rcpt_str = ", ".join(sent_to) if sent_to else "store"
+            actor = sent_by or "system"
+            new_line = (
+                f"[{ts_note}] Rejection email sent to {rcpt_str} (by {actor}). "
+                f"Claim Settled Date -> {settled_date_iso}, Status -> Rejected, Sheet STATUS -> CLOSED."
+            )
+            old_hist = existing_notes
+            if len(old_hist) > 40000:
+                old_hist = "\n".join(old_hist.splitlines()[-200:])
+            combined_notes = f"{old_hist}\n{new_line}" if old_hist.strip() else new_line
+
+            pg_payload = {
+                "Claim ID": target_claim_id,
+                "Claim Settled Date": settled_date_iso,
+                "Status": "Rejected",
+                "Complete (Yes/No)": "Yes",
+                "Follow Up - Notes": combined_notes,
+                "Last Updated Timestamp": _ist_now_str(),
+            }
+            pg_res = upsert_claim_to_postgres(pg_payload, source="portal")
+            if pg_res.get("success"):
+                portal_updated = True
+                portal_detail = f"Portal: Settled {settled_date_iso}, Status -> Rejected"
+                if _portal_cache_invalidator:
+                    try:
+                        _portal_cache_invalidator()
+                    except Exception:
+                        pass
+                logger.info(
+                    f"[EMAIL_REJ_SYNC] Updated PostgreSQL claim {target_claim_id}: "
+                    f"Claim Settled Date={settled_date_iso}, Status=Rejected, Complete=Yes"
+                )
+            else:
+                portal_detail = f"Portal DB update failed ({pg_res.get('error')})"
+                logger.warning(f"[EMAIL_REJ_SYNC] PG upsert failed for {target_claim_id}: {pg_res.get('error')}")
+        else:
+            portal_detail = "Claim not found in OG Portal DB"
+            logger.warning(f"[EMAIL_REJ_SYNC] Could not match claim in PG claims (cid={raw_cid!r}, sr={raw_sr!r})")
+    except Exception as pg_err:
+        portal_detail = f"Portal DB error ({pg_err})"
+        logger.error(f"[EMAIL_REJ_SYNC] PostgreSQL update error for {raw_cid or raw_sr}: {pg_err}", exc_info=True)
+
+    # 2. Update Google Sheet Column L (`STATUS`) -> `CLOSED` and Column AC (`Status`) -> `Rejected`
+    web_app_url = (os.environ.get("WEB_APP_URL") or "").strip()
+    if not web_app_url:
+        sheet_detail = "WEB_APP_URL not configured"
+    elif existing_sub_date and existing_sub_date < SHEET_UPDATE_CUTOFF_DATE:
+        sheet_detail = "Pre-cutoff claim skipped"
+    elif not target_claim_id and not effective_sr:
+        sheet_detail = "Missing Claim ID & SR No for sheet lookup"
+    else:
+        sheet_payload = {
+            "STATUS": "CLOSED",
+            "Status": "Rejected",
+        }
+        if target_claim_id:
+            sheet_payload["Claim ID"] = target_claim_id
+        if effective_sr:
+            if effective_sr.startswith("CLM-"):
+                sheet_payload["_legacy_sr_lookup"] = effective_sr
+            else:
+                sheet_payload["SR No"] = effective_sr
+
+        try:
+            logger.info(
+                f"[EMAIL_REJ_SHEET] Posting STATUS='CLOSED' & Status='Rejected' to Sheet "
+                f"for Claim ID={target_claim_id!r}, SR={effective_sr!r}"
+            )
+            resp = requests.post(web_app_url, json=sheet_payload, timeout=15)
+            logger.info(f"[EMAIL_REJ_SHEET] Response: {resp.status_code} - {resp.text[:200]}")
+            if resp.status_code in (200, 201, 202):
+                try:
+                    body = resp.json()
+                    if body.get("status") in ("updated", "created"):
+                        sheet_updated = True
+                        row_num = body.get("row", "?")
+                        sheet_detail = f"Sheet STATUS -> CLOSED (row {row_num})"
+                    elif body.get("status") == "error":
+                        sheet_detail = f"Sheet script error: {body.get('message', resp.text[:120])}"
+                    else:
+                        sheet_updated = True
+                        sheet_detail = "Sheet STATUS -> CLOSED"
+                except Exception:
+                    sheet_updated = True
+                    sheet_detail = "Sheet STATUS -> CLOSED"
+            else:
+                sheet_detail = f"Sheet HTTP {resp.status_code}"
+        except Exception as sh_err:
+            sheet_detail = f"Sheet sync error ({sh_err})"
+            logger.error(f"[EMAIL_REJ_SHEET] Failed updating sheet for {target_claim_id or effective_sr}: {sh_err}")
+
+    return {
+        "settled_date": settled_date_iso,
+        "portal_updated": portal_updated,
+        "portal_detail": portal_detail,
+        "sheet_updated": sheet_updated,
+        "sheet_detail": sheet_detail,
+    }
+
+
+# ============================================================================
 # EXECUTE SINGLE CLAIM SEND (Records Sent / Failed + Audit Log in PostgreSQL)
 # ============================================================================
 
@@ -1623,6 +1811,13 @@ def execute_claim_send(
             else ""
         )
         status_label = "test_sent" if is_test else "sent"
+        sync_res = None
+        if not is_test:
+            sync_res = _sync_portal_and_sheet_after_rejection(claim, final_to, sent_by=sent_by)
+
+        effective_settled_date = (
+            sync_res["settled_date"] if sync_res else (claim.get("rejection_date") or "")
+        )
         record_sent_log(
             dedup_key=claim["dedup_key"],
             claim_id=claim["claim_id"],
@@ -1630,7 +1825,7 @@ def execute_claim_send(
             osid=claim["osid"],
             customer_name=claim["customer_name"],
             customer_mobile=claim.get("mobile", ""),
-            settled_date=claim.get("rejection_date", ""),
+            settled_date=effective_settled_date,
             branch=claim["branch"],
             category=claim["category"],
             template_name=pkg["template_name"],
@@ -1658,14 +1853,22 @@ def execute_claim_send(
                 template_name=pkg["template_name"],
                 sent_by=sent_by,
             )
+
+        sync_suffix = ""
+        if sync_res:
+            parts = [p for p in (sync_res.get("portal_detail"), sync_res.get("sheet_detail")) if p]
+            if parts:
+                sync_suffix = " · " + " · ".join(parts)
+
         return {
             "ok": True,
             "is_test": is_test,
             "to": final_to,
+            "portal_sync": sync_res,
             "message": (
                 f"Test email redirected to {final_to[0]} (Test Mode is ON)."
                 if is_test
-                else f"Email sent to {', '.join(final_to)}{att_suffix}"
+                else f"Email sent to {', '.join(final_to)}{att_suffix}{sync_suffix}"
             ),
         }
     except Exception as exc:
