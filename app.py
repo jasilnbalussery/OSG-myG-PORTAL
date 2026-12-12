@@ -2079,12 +2079,17 @@ def sheet_webhook_update():
         ):
             _maybe_auto_notify_spare_part(claim_id, incoming_onsitego)
 
-        # Auto-mark Repair Completed + Settled Date + Sheet STATUS=CLOSED when ONSITEGO - STATUS is 'Closed'
+        # Auto-mark Repair Completed / Cancelled + Settled Date + Sheet STATUS=CLOSED
         if existed_in_db and incoming_onsitego.strip().lower() == "closed":
             wh_date = str(data.get("DATE") or "").strip()
             wh_col_l = str(data.get("STATUS") or "").strip()
             wh_sr = str(data.get("SR No") or data.get("sr_no") or "").strip()
             _maybe_auto_complete_closed_claim(claim_id, wh_date, wh_col_l, wh_sr)
+        elif existed_in_db and _is_sr_cancelled_status(incoming_onsitego):
+            wh_date = str(data.get("DATE") or "").strip()
+            wh_col_l = str(data.get("STATUS") or "").strip()
+            wh_sr = str(data.get("SR No") or data.get("sr_no") or "").strip()
+            _maybe_auto_cancel_sr_claim(claim_id, wh_date, wh_col_l, wh_sr, incoming_onsitego)
 
         return jsonify({"success": True})
     except Exception as e:
@@ -2515,12 +2520,21 @@ def _maybe_auto_notify_spare_part(claim_id: str, new_onsitego_status: str):
 
 
 # ─────────────────────────────────────────────────────────────────
-# AUTO-COMPLETE CLOSED CLAIMS (ONSITEGO - STATUS == 'Closed')
+# AUTO-COMPLETE CLOSED & SR CANCELLED CLAIMS
 # ─────────────────────────────────────────────────────────────────
 AUTO_COMPLETE_START_DATE = datetime.date(2026, 12, 11)
 AUTO_COMPLETE_OPEN_STATUSES = {"", "submitted", "registered", "follow up"}
 _AUTO_COMPLETE_LOCK = threading.Lock()
 _AUTO_COMPLETE_TABLE_READY = False
+_SR_CANCEL_TABLE_READY = False
+
+
+def _is_sr_cancelled_status(val: str) -> bool:
+    """Return True when ONSITEGO - STATUS indicates an SR Cancelled case (never matches 'Replacement Cancellation pending')."""
+    low = str(val or "").strip().lower()
+    if not low:
+        return False
+    return low in ("sr cancelled", "sr canceled") or low.startswith(("sr cancelled", "sr canceled"))
 
 
 def _parse_sheet_col_j_date(raw_val) -> datetime.date | None:
@@ -2559,6 +2573,22 @@ def _ensure_auto_complete_table(conn):
     _AUTO_COMPLETE_TABLE_READY = True
 
 
+def _ensure_sr_cancel_table(conn):
+    global _SR_CANCEL_TABLE_READY
+    if _SR_CANCEL_TABLE_READY:
+        return
+    with conn.cursor() as cur:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS sr_cancelled_auto_locks (
+                claim_id TEXT PRIMARY KEY,
+                settled_date TEXT,
+                locked_at TIMESTAMPTZ DEFAULT NOW()
+            );
+        """)
+    conn.commit()
+    _SR_CANCEL_TABLE_READY = True
+
+
 def _acquire_auto_complete_lock(claim_id: str, settled_date_iso: str) -> bool:
     """Atomically claim a per-claim DB lock so auto-completion & WhatsApp fire strictly once."""
     if not PG_AVAILABLE:
@@ -2585,23 +2615,55 @@ def _acquire_auto_complete_lock(claim_id: str, settled_date_iso: str) -> bool:
         return False
 
 
-def _update_sheet_closed_repair_completed(claim_id: str, existing_claim, sr_no_hint: str = "") -> dict:
-    """Update Google Sheet Column L ('STATUS') -> 'CLOSED' and Column AC ('Status') -> 'Repair Completed'."""
+def _acquire_sr_cancelled_lock(claim_id: str, settled_date_iso: str) -> bool:
+    """Atomically claim a per-claim DB lock so SR Cancelled auto-update fires strictly once."""
+    if not PG_AVAILABLE:
+        return True
+    try:
+        from services.pg_sync import _get_connection
+        conn = _get_connection()
+        try:
+            _ensure_sr_cancel_table(conn)
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO sr_cancelled_auto_locks (claim_id, settled_date)
+                    VALUES (%s, %s)
+                    ON CONFLICT (claim_id) DO NOTHING
+                    RETURNING claim_id;
+                """, (str(claim_id), str(settled_date_iso or "")))
+                inserted = cur.fetchone() is not None
+            conn.commit()
+            return inserted
+        finally:
+            conn.close()
+    except Exception as e:
+        logging.warning(f"[AUTO_CANCEL] Failed to acquire lock for {claim_id}: {e}")
+        return False
+
+
+def _update_sheet_closed_status(
+    claim_id: str,
+    existing_claim,
+    portal_status: str,
+    sr_no_hint: str = "",
+    log_tag: str = "AUTO_COMPLETE_SHEET",
+) -> dict:
+    """Update Google Sheet Column L ('STATUS') -> 'CLOSED' and Column AC ('Status') -> portal_status."""
     web_app_url = (os.environ.get("WEB_APP_URL") or "").strip()
     if not web_app_url:
-        logging.warning(f"[AUTO_COMPLETE_SHEET] WEB_APP_URL not set — skipped for {claim_id}.")
+        logging.warning(f"[{log_tag}] WEB_APP_URL not set — skipped for {claim_id}.")
         return {"updated": False, "detail": "WEB_APP_URL not configured"}
 
     claim_registered_date = existing_claim.created_at if existing_claim else None
     if claim_registered_date and claim_registered_date.replace(tzinfo=None) < WHATSAPP_CUTOFF_DATE:
-        logging.info(f"[AUTO_COMPLETE_SHEET] Skipping pre-cutoff claim {claim_id}.")
+        logging.info(f"[{log_tag}] Skipping pre-cutoff claim {claim_id}.")
         return {"updated": False, "detail": "Pre-cutoff claim skipped"}
 
     effective_sr = (sr_no_hint or (existing_claim.sr_no if existing_claim else "") or "").strip()
     sheet_payload = {
         "Claim ID": str(claim_id).strip(),
         "STATUS": "CLOSED",
-        "Status": "Repair Completed",
+        "Status": str(portal_status).strip(),
     }
     if effective_sr:
         if effective_sr.startswith("CLM-"):
@@ -2610,9 +2672,9 @@ def _update_sheet_closed_repair_completed(claim_id: str, existing_claim, sr_no_h
             sheet_payload["SR No"] = effective_sr
 
     try:
-        logging.info(f"[AUTO_COMPLETE_SHEET] Posting STATUS='CLOSED' & Status='Repair Completed' for {claim_id}")
+        logging.info(f"[{log_tag}] Posting STATUS='CLOSED' & Status='{portal_status}' for {claim_id}")
         resp = requests.post(web_app_url, json=sheet_payload, timeout=15)
-        logging.info(f"[AUTO_COMPLETE_SHEET] Response for {claim_id}: {resp.status_code} - {resp.text[:200]}")
+        logging.info(f"[{log_tag}] Response for {claim_id}: {resp.status_code} - {resp.text[:200]}")
         if resp.status_code in (200, 201, 202):
             try:
                 body = resp.json()
@@ -2625,8 +2687,19 @@ def _update_sheet_closed_repair_completed(claim_id: str, existing_claim, sr_no_h
             return {"updated": True, "detail": "Sheet STATUS -> CLOSED"}
         return {"updated": False, "detail": f"Sheet HTTP {resp.status_code}"}
     except Exception as err:
-        logging.error(f"[AUTO_COMPLETE_SHEET] Failed for {claim_id}: {err}")
+        logging.error(f"[{log_tag}] Failed for {claim_id}: {err}")
         return {"updated": False, "detail": f"Sheet sync error: {err}"}
+
+
+def _update_sheet_closed_repair_completed(claim_id: str, existing_claim, sr_no_hint: str = "") -> dict:
+    """Update Google Sheet Column L ('STATUS') -> 'CLOSED' and Column AC ('Status') -> 'Repair Completed'."""
+    return _update_sheet_closed_status(
+        claim_id,
+        existing_claim,
+        portal_status="Repair Completed",
+        sr_no_hint=sr_no_hint,
+        log_tag="AUTO_COMPLETE_SHEET",
+    )
 
 
 def _maybe_auto_complete_closed_claim(
@@ -2804,6 +2877,107 @@ def _maybe_auto_complete_closed_claim(
             return False
     except Exception as e:
         logging.error(f"[AUTO_COMPLETE] Unexpected error for {claim_id}: {e}", exc_info=True)
+        return False
+
+
+def _maybe_auto_cancel_sr_claim(
+    claim_id: str,
+    sheet_date_raw: str,
+    sheet_col_l: str = "",
+    sr_no_hint: str = "",
+    onsitego_label: str = "SR Cancelled",
+    db_row: dict | None = None,
+) -> bool:
+    """
+    When Google Sheet Column K ('ONSITEGO - STATUS') is 'SR Cancelled' (case-insensitive)
+    on an open claim with Column J ('DATE') >= AUTO_COMPLETE_START_DATE and Column L != 'CLOSED':
+      1. Set OSG Portal Status -> 'Cancelled' and Claim Settled Date -> Column J date.
+      2. Update Google Sheet Column L ('STATUS') -> 'CLOSED' and Column AC ('Status') -> 'Cancelled'.
+    Does NOT send WhatsApp (matches manual 'Cancelled' save) and never touches
+    Replacement Approved, Rejected, Repair Completed, No Issue, or already-Cancelled claims.
+    """
+    if not PG_AVAILABLE:
+        return False
+
+    try:
+        # Gate 1: Sheet Column L must not already be CLOSED
+        if str(sheet_col_l or "").strip().upper() == "CLOSED":
+            return False
+
+        # Gate 2: Sheet Column J ('DATE') must be present and >= AUTO_COMPLETE_START_DATE
+        parsed_dt = _parse_sheet_col_j_date(sheet_date_raw)
+        if not parsed_dt or parsed_dt < AUTO_COMPLETE_START_DATE:
+            return False
+        settled_date_iso = parsed_dt.isoformat()
+
+        with _AUTO_COMPLETE_LOCK:
+            all_claims = fetch_claims_from_db(force_refresh=True)
+            existing_claim = next((c for c in all_claims if str(c.claim_id) == str(claim_id)), None)
+            if not existing_claim:
+                return False
+
+            # Gate 3: Portal status must still be active/open
+            current_status_low = str(existing_claim.status or "").strip().lower()
+            if current_status_low not in AUTO_COMPLETE_OPEN_STATUSES:
+                logging.info(
+                    f"[AUTO_CANCEL] Skipping {claim_id} — current status '{existing_claim.status}' is not open."
+                )
+                return False
+
+            # Gate 4: Atomically claim per-claim DB lock BEFORE mutating
+            if not _acquire_sr_cancelled_lock(claim_id, settled_date_iso):
+                logging.info(f"[AUTO_CANCEL] Skipping {claim_id} — auto-cancel lock already claimed.")
+                return False
+
+            logging.info(
+                f"[AUTO_CANCEL] Processing SR Cancelled claim {claim_id} ({existing_claim.customer_name}) "
+                f"-> Cancelled, Settled Date={settled_date_iso}"
+            )
+
+            # Step 1: Update Google Sheet Column L ('STATUS') -> 'CLOSED' and Column AC ('Status') -> 'Cancelled'
+            sheet_res = _update_sheet_closed_status(
+                claim_id,
+                existing_claim,
+                portal_status="Cancelled",
+                sr_no_hint=sr_no_hint,
+                log_tag="AUTO_CANCEL_SHEET",
+            )
+            sheet_note_part = f" · {sheet_res.get('detail')}" if sheet_res.get("detail") else ""
+
+            # Step 2: Build PostgreSQL payload (matching manual update_claim for 'Cancelled')
+            ist_now = get_ist_now()
+            timestamp = ist_now.strftime('%d-%m-%Y %I:%M %p')
+            label = str(onsitego_label or "SR Cancelled").strip() or "SR Cancelled"
+            note_line = (
+                f"[{timestamp}] Auto-updated to 'Cancelled' (ONSITEGO STATUS: {label}, "
+                f"Settled Date: {settled_date_iso}{sheet_note_part})."
+            )
+            old_history = existing_claim.follow_up_notes or ""
+            if len(old_history) > 40000:
+                old_history = "\n".join(old_history.splitlines()[-200:])
+
+            payload = {
+                "Claim ID": claim_id,
+                "Status": "Cancelled",
+                "Claim Settled Date": settled_date_iso,
+                "Last Updated Timestamp": ist_now.strftime('%Y-%m-%d %H:%M:%S'),
+                "Follow Up - Notes": f"{old_history}\n{note_line}" if str(old_history).strip() else note_line,
+            }
+
+            # Step 3: Upsert to PostgreSQL as source="portal"
+            from services.pg_sync import upsert_claim_to_postgres
+            pg_res = upsert_claim_to_postgres(payload, source="portal")
+            if pg_res.get("success"):
+                invalidate_cache()
+                logging.info(
+                    f"[AUTO_CANCEL] Completed {claim_id}: Status=Cancelled, "
+                    f"Settled={settled_date_iso}, Sheet={sheet_res.get('detail')}"
+                )
+                return True
+            logging.error(f"[AUTO_CANCEL] PostgreSQL upsert failed for {claim_id}: {pg_res.get('error')}")
+            return False
+    except Exception as e:
+        logging.error(f"[AUTO_CANCEL] Unexpected error for {claim_id}: {e}", exc_info=True)
         return False
 
 
@@ -5298,16 +5472,19 @@ def start_sheet_poller():
                         ):
                             _maybe_auto_notify_spare_part(cid, s_onsitego)
 
-                    # Auto-mark Repair Completed + Settled Date (Col J) + WhatsApp + Sheet STATUS=CLOSED
-                    # whenever ONSITEGO - STATUS is 'Closed' on an open claim whose Sheet STATUS is not yet CLOSED
+                    # Auto-mark Repair Completed (for 'Closed') or Cancelled (for 'SR Cancelled')
+                    # + Settled Date (Col J) + Sheet STATUS=CLOSED on open claims not yet CLOSED in sheet
                     if (
                         db_row
-                        and s_onsitego.lower() == "closed"
                         and s_sheet_status.upper() != "CLOSED"
                         and str(db_row.get("Status") or "").strip().lower() in AUTO_COMPLETE_OPEN_STATUSES
                     ):
-                        if _maybe_auto_complete_closed_claim(cid, s_date, s_sheet_status, s_sr_no, db_row):
-                            updates_made = True
+                        if s_onsitego.lower() == "closed":
+                            if _maybe_auto_complete_closed_claim(cid, s_date, s_sheet_status, s_sr_no, db_row):
+                                updates_made = True
+                        elif _is_sr_cancelled_status(s_onsitego):
+                            if _maybe_auto_cancel_sr_claim(cid, s_date, s_sheet_status, s_sr_no, s_onsitego, db_row):
+                                updates_made = True
                         
                 if updates_made:
                     global CLAIMS_CACHE
