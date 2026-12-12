@@ -2079,6 +2079,13 @@ def sheet_webhook_update():
         ):
             _maybe_auto_notify_spare_part(claim_id, incoming_onsitego)
 
+        # Auto-mark Repair Completed + Settled Date + Sheet STATUS=CLOSED when ONSITEGO - STATUS is 'Closed'
+        if existed_in_db and incoming_onsitego.strip().lower() == "closed":
+            wh_date = str(data.get("DATE") or "").strip()
+            wh_col_l = str(data.get("STATUS") or "").strip()
+            wh_sr = str(data.get("SR No") or data.get("sr_no") or "").strip()
+            _maybe_auto_complete_closed_claim(claim_id, wh_date, wh_col_l, wh_sr)
+
         return jsonify({"success": True})
     except Exception as e:
         print(f"Webhook update error: {e}")
@@ -2505,6 +2512,299 @@ def _maybe_auto_notify_spare_part(claim_id: str, new_onsitego_status: str):
         logging.info(f"[SPARE_AUTO] Result for {claim_id}: {res}")
     except Exception as e:
         logging.error(f"[SPARE_AUTO] Unexpected error for {claim_id}: {e}", exc_info=True)
+
+
+# ─────────────────────────────────────────────────────────────────
+# AUTO-COMPLETE CLOSED CLAIMS (ONSITEGO - STATUS == 'Closed')
+# ─────────────────────────────────────────────────────────────────
+AUTO_COMPLETE_START_DATE = datetime.date(2026, 12, 11)
+AUTO_COMPLETE_OPEN_STATUSES = {"", "submitted", "registered", "follow up"}
+_AUTO_COMPLETE_LOCK = threading.Lock()
+_AUTO_COMPLETE_TABLE_READY = False
+
+
+def _parse_sheet_col_j_date(raw_val) -> datetime.date | None:
+    """Parse Google Sheet Column J ('DATE') from YYYY-MM-DD or DD/MM/YYYY into a date object."""
+    if not raw_val:
+        return None
+    s = str(raw_val).strip()
+    if not s or s.lower() in ("nan", "none", "nat"):
+        return None
+    head = s[:10]
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d", "%d.%m.%Y"):
+        try:
+            return datetime.datetime.strptime(head, fmt).date()
+        except ValueError:
+            continue
+    try:
+        from dateutil import parser as _dt_parser
+        return _dt_parser.parse(s, dayfirst=True).date()
+    except Exception:
+        return None
+
+
+def _ensure_auto_complete_table(conn):
+    global _AUTO_COMPLETE_TABLE_READY
+    if _AUTO_COMPLETE_TABLE_READY:
+        return
+    with conn.cursor() as cur:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS repair_completed_auto_locks (
+                claim_id TEXT PRIMARY KEY,
+                settled_date TEXT,
+                locked_at TIMESTAMPTZ DEFAULT NOW()
+            );
+        """)
+    conn.commit()
+    _AUTO_COMPLETE_TABLE_READY = True
+
+
+def _acquire_auto_complete_lock(claim_id: str, settled_date_iso: str) -> bool:
+    """Atomically claim a per-claim DB lock so auto-completion & WhatsApp fire strictly once."""
+    if not PG_AVAILABLE:
+        return True
+    try:
+        from services.pg_sync import _get_connection
+        conn = _get_connection()
+        try:
+            _ensure_auto_complete_table(conn)
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO repair_completed_auto_locks (claim_id, settled_date)
+                    VALUES (%s, %s)
+                    ON CONFLICT (claim_id) DO NOTHING
+                    RETURNING claim_id;
+                """, (str(claim_id), str(settled_date_iso or "")))
+                inserted = cur.fetchone() is not None
+            conn.commit()
+            return inserted
+        finally:
+            conn.close()
+    except Exception as e:
+        logging.warning(f"[AUTO_COMPLETE] Failed to acquire lock for {claim_id}: {e}")
+        return False
+
+
+def _update_sheet_closed_repair_completed(claim_id: str, existing_claim, sr_no_hint: str = "") -> dict:
+    """Update Google Sheet Column L ('STATUS') -> 'CLOSED' and Column AC ('Status') -> 'Repair Completed'."""
+    web_app_url = (os.environ.get("WEB_APP_URL") or "").strip()
+    if not web_app_url:
+        logging.warning(f"[AUTO_COMPLETE_SHEET] WEB_APP_URL not set — skipped for {claim_id}.")
+        return {"updated": False, "detail": "WEB_APP_URL not configured"}
+
+    claim_registered_date = existing_claim.created_at if existing_claim else None
+    if claim_registered_date and claim_registered_date.replace(tzinfo=None) < WHATSAPP_CUTOFF_DATE:
+        logging.info(f"[AUTO_COMPLETE_SHEET] Skipping pre-cutoff claim {claim_id}.")
+        return {"updated": False, "detail": "Pre-cutoff claim skipped"}
+
+    effective_sr = (sr_no_hint or (existing_claim.sr_no if existing_claim else "") or "").strip()
+    sheet_payload = {
+        "Claim ID": str(claim_id).strip(),
+        "STATUS": "CLOSED",
+        "Status": "Repair Completed",
+    }
+    if effective_sr:
+        if effective_sr.startswith("CLM-"):
+            sheet_payload["_legacy_sr_lookup"] = effective_sr
+        else:
+            sheet_payload["SR No"] = effective_sr
+
+    try:
+        logging.info(f"[AUTO_COMPLETE_SHEET] Posting STATUS='CLOSED' & Status='Repair Completed' for {claim_id}")
+        resp = requests.post(web_app_url, json=sheet_payload, timeout=15)
+        logging.info(f"[AUTO_COMPLETE_SHEET] Response for {claim_id}: {resp.status_code} - {resp.text[:200]}")
+        if resp.status_code in (200, 201, 202):
+            try:
+                body = resp.json()
+                if body.get("status") in ("updated", "created"):
+                    return {"updated": True, "detail": f"Sheet STATUS -> CLOSED (row {body.get('row', '?')})"}
+                if body.get("status") == "error":
+                    return {"updated": False, "detail": f"Sheet script error: {body.get('message', resp.text[:120])}"}
+            except Exception:
+                pass
+            return {"updated": True, "detail": "Sheet STATUS -> CLOSED"}
+        return {"updated": False, "detail": f"Sheet HTTP {resp.status_code}"}
+    except Exception as err:
+        logging.error(f"[AUTO_COMPLETE_SHEET] Failed for {claim_id}: {err}")
+        return {"updated": False, "detail": f"Sheet sync error: {err}"}
+
+
+def _maybe_auto_complete_closed_claim(
+    claim_id: str,
+    sheet_date_raw: str,
+    sheet_col_l: str = "",
+    sr_no_hint: str = "",
+    db_row: dict | None = None,
+) -> bool:
+    """
+    When Google Sheet Column K ('ONSITEGO - STATUS') is 'Closed' (exact, case-insensitive)
+    on an open claim with Column J ('DATE') >= AUTO_COMPLETE_START_DATE and Column L != 'CLOSED':
+      1. Set OSG Portal Status -> 'Repair Completed' and Claim Settled Date -> Column J date.
+      2. Clear any stale Replacement workflow flags (matches manual 'Repair Completed' save).
+      3. Send 'myg_onsitego_repair_completed_main' WhatsApp message once per claim.
+      4. Update Google Sheet Column L ('STATUS') -> 'CLOSED' and Column AC ('Status') -> 'Repair Completed'.
+    Never touches Replacement Approved, Rejected, Cancelled, No Issue, or already-completed claims.
+    """
+    if not PG_AVAILABLE:
+        return False
+
+    try:
+        # Gate 1: Sheet Column L must not already be CLOSED
+        if str(sheet_col_l or "").strip().upper() == "CLOSED":
+            return False
+
+        # Gate 2: Sheet Column J ('DATE') must be present and >= AUTO_COMPLETE_START_DATE
+        # (also ensures we wait if user typed 'Closed' first and enters DATE a moment later)
+        parsed_dt = _parse_sheet_col_j_date(sheet_date_raw)
+        if not parsed_dt or parsed_dt < AUTO_COMPLETE_START_DATE:
+            return False
+        settled_date_iso = parsed_dt.isoformat()
+
+        with _AUTO_COMPLETE_LOCK:
+            # Always read fresh DB state for this claim so status/notes/dedup are accurate
+            all_claims = fetch_claims_from_db(force_refresh=True)
+            existing_claim = next((c for c in all_claims if str(c.claim_id) == str(claim_id)), None)
+            if not existing_claim:
+                return False
+
+            # Gate 3: Portal status must still be active/open (never overwrite Replacement/Rejected/Cancelled/No Issue/Completed)
+            current_status_low = str(existing_claim.status or "").strip().lower()
+            if current_status_low not in AUTO_COMPLETE_OPEN_STATUSES:
+                logging.info(
+                    f"[AUTO_COMPLETE] Skipping {claim_id} — current status '{existing_claim.status}' is not open."
+                )
+                return False
+
+            # Gate 4: Atomically claim per-claim DB lock BEFORE calling WhatsApp or mutating
+            if not _acquire_auto_complete_lock(claim_id, settled_date_iso):
+                logging.info(f"[AUTO_COMPLETE] Skipping {claim_id} — auto-complete lock already claimed.")
+                return False
+
+            logging.info(
+                f"[AUTO_COMPLETE] Processing Closed claim {claim_id} ({existing_claim.customer_name}) "
+                f"-> Repair Completed, Settled Date={settled_date_iso}"
+            )
+
+            # Build PostgreSQL payload (matching manual update_claim for 'Repair Completed')
+            ist_now = get_ist_now()
+            timestamp = ist_now.strftime('%d-%m-%Y %I:%M %p')
+            payload = {
+                "Claim ID": claim_id,
+                "Status": "Repair Completed",
+                "Claim Settled Date": settled_date_iso,
+                "Last Updated Timestamp": ist_now.strftime('%Y-%m-%d %H:%M:%S'),
+                # Mutual exclusivity: clear any stale Replacement workflow flags
+                "Customer Confirmation": "",
+                "Approval Mail Received From Onsitego (Yes/No)": "",
+                "Mail Sent To Store (Yes/No)": "",
+                "Invoice Generated (Yes/No)": "",
+                "Invoice Sent To Onsitego (Yes/No)": "",
+                "Settlement Mail to Accounts(Yes/No)": "",
+                "Settled With Accounts (Yes/No)": "",
+                "Replacement: Confirmation Pending": "",
+                "Replacement: OSG Approval": "",
+                "Replacement: Mail to Store": "",
+                "Replacement: Invoice Generated": "",
+                "Replacement: Invoice Sent to OSG": "",
+                "Replacement: Settlement Mail to Accounts": "",
+                "Replacement: Settled with Accounts": "",
+            }
+
+            # Step 1: Send 'Repair Completed' WhatsApp message (once per claim, deduped via Last_Notified_Status)
+            wa_note_part = ""
+            last_notif_up = str(
+                (existing_claim.data.get("Last_Notified_Status") if existing_claim.data else "") or ""
+            ).strip().upper()
+            if last_notif_up != "REPAIR COMPLETED":
+                try:
+                    from services.whatsapp_service import send_whatsapp_message
+
+                    mobile = str(existing_claim.mobile_no or "").strip()
+                    if '.' in mobile:
+                        mobile = mobile.split('.')[0]
+                    c_name = str(existing_claim.customer_name or "").strip() or "Customer"
+                    c_sr_no = str(sr_no_hint or existing_claim.sr_no or "").strip() or claim_id
+
+                    if not mobile or len(mobile.replace('+', '').replace(' ', '')) < 10:
+                        logging.warning(f"[AUTO_COMPLETE_WA] {claim_id} — invalid/empty mobile '{mobile}'. Skipping WA.")
+                    else:
+                        logging.info(
+                            f"[AUTO_COMPLETE_WA] Sending myg_onsitego_repair_completed_main for {claim_id} "
+                            f"to {mobile} (params={[c_name, c_sr_no]})"
+                        )
+                        wa_resp = send_whatsapp_message(
+                            mobile=mobile,
+                            template_name="myg_onsitego_repair_completed_main",
+                            params=[c_name, c_sr_no],
+                        )
+                        logging.info(f"[AUTO_COMPLETE_WA] Response for {claim_id}: {wa_resp}")
+                        if not wa_resp.get("blocked") and wa_resp.get("status_code") in [200, 201, 202]:
+                            payload["Last_Notified_Status"] = "Repair Completed"
+                            payload["Last_Notified_At"] = datetime.datetime.utcnow().isoformat()
+                            wa_note_part = " · WhatsApp 'Repair Completed' sent"
+                            # Log sent message to whatsapp_message_logs for WA Reports
+                            try:
+                                wa_body = wa_resp.get("response", {})
+                                wa_msg_id = None
+                                if isinstance(wa_body, dict):
+                                    wa_msg_id = (
+                                        wa_body.get("messageId")
+                                        or wa_body.get("message_id")
+                                        or wa_body.get("id")
+                                    )
+                                    if not wa_msg_id:
+                                        msgs = wa_body.get("messages", [])
+                                        if msgs and isinstance(msgs, list):
+                                            wa_msg_id = msgs[0].get("id")
+                                if not wa_msg_id:
+                                    import uuid
+                                    wa_msg_id = f"rc_auto_{uuid.uuid4()}"
+                                mobile_e164 = f"91{mobile}" if len(mobile) == 10 else mobile
+                                wa_conn = psycopg2.connect(os.environ.get("DATABASE_URL"))
+                                try:
+                                    with wa_conn.cursor() as wa_cur:
+                                        wa_cur.execute("""
+                                            INSERT INTO whatsapp_message_logs (message_id, mobile_number, status, failure_reason)
+                                            VALUES (%s, %s, 'sent', '')
+                                            ON CONFLICT (message_id) DO NOTHING
+                                        """, (str(wa_msg_id), mobile_e164))
+                                    wa_conn.commit()
+                                finally:
+                                    wa_conn.close()
+                            except Exception as log_err:
+                                logging.warning(f"[AUTO_COMPLETE_WA_LOG] Failed to log WA row for {claim_id}: {log_err}")
+                except Exception as wa_err:
+                    logging.error(f"[AUTO_COMPLETE_WA] WhatsApp error for {claim_id}: {wa_err}", exc_info=True)
+
+            # Step 2: Update Google Sheet Column L ('STATUS') -> 'CLOSED' and Column AC ('Status') -> 'Repair Completed'
+            sheet_res = _update_sheet_closed_repair_completed(claim_id, existing_claim, sr_no_hint=sr_no_hint)
+            sheet_note_part = f" · {sheet_res.get('detail')}" if sheet_res.get("detail") else ""
+
+            # Append clean audit entry to Follow Up - Notes
+            note_line = (
+                f"[{timestamp}] Auto-updated to 'Repair Completed' (ONSITEGO STATUS: Closed, "
+                f"Settled Date: {settled_date_iso}{wa_note_part}{sheet_note_part})."
+            )
+            old_history = existing_claim.follow_up_notes or ""
+            if len(old_history) > 40000:
+                old_history = "\n".join(old_history.splitlines()[-200:])
+            payload["Follow Up - Notes"] = f"{old_history}\n{note_line}" if str(old_history).strip() else note_line
+
+            # Step 3: Upsert to PostgreSQL as source="portal" (protects Status & Settled Date from poller races)
+            from services.pg_sync import upsert_claim_to_postgres
+            pg_res = upsert_claim_to_postgres(payload, source="portal")
+            if pg_res.get("success"):
+                invalidate_cache()
+                logging.info(
+                    f"[AUTO_COMPLETE] Completed {claim_id}: Status=Repair Completed, "
+                    f"Settled={settled_date_iso}, Sheet={sheet_res.get('detail')}"
+                )
+                return True
+            logging.error(f"[AUTO_COMPLETE] PostgreSQL upsert failed for {claim_id}: {pg_res.get('error')}")
+            return False
+    except Exception as e:
+        logging.error(f"[AUTO_COMPLETE] Unexpected error for {claim_id}: {e}", exc_info=True)
+        return False
 
 
 @app.route('/notify-spare-parts')
@@ -4928,11 +5228,13 @@ def start_sheet_poller():
                 for cid, row in dedup_sheet_rows.items():
                     db_row = db_dict.get(cid, {})
                     
-                    # Extract sheet Remarks, Onsitego, and SR No
+                    # Extract sheet Remarks, Onsitego, SR No, DATE (Col J), and STATUS (Col L)
                     # Note: sheet may have both 'REMARKS' and 'Remarks' columns — pick first non-empty
                     s_remarks = ""
                     s_onsitego = ""
                     s_sr_no = ""
+                    s_date = str(row.get("DATE") or "").strip()
+                    s_sheet_status = str(row.get("STATUS") or "").strip()
                     for k, v in row.items():
                         if str(k).strip().lower() == "remarks":
                             val = str(v).strip()
@@ -4958,6 +5260,8 @@ def start_sheet_poller():
                     if s_remarks.lower() in ('nan', 'none', 'nat'): s_remarks = ""
                     if s_onsitego.lower() in ('nan', 'none', 'nat'): s_onsitego = ""
                     if s_sr_no.lower() in ('nan', 'none', 'nat'): s_sr_no = ""
+                    if s_date.lower() in ('nan', 'none', 'nat'): s_date = ""
+                    if s_sheet_status.lower() in ('nan', 'none', 'nat'): s_sheet_status = ""
                     if db_remarks.lower() in ('nan', 'none', 'nat'): db_remarks = ""
                     if db_onsitego.lower() in ('nan', 'none', 'nat'): db_onsitego = ""
                     if db_sr_no.lower() in ('nan', 'none', 'nat'): db_sr_no = ""
@@ -4993,6 +5297,17 @@ def start_sheet_poller():
                             and _is_eta_with_date(s_onsitego)
                         ):
                             _maybe_auto_notify_spare_part(cid, s_onsitego)
+
+                    # Auto-mark Repair Completed + Settled Date (Col J) + WhatsApp + Sheet STATUS=CLOSED
+                    # whenever ONSITEGO - STATUS is 'Closed' on an open claim whose Sheet STATUS is not yet CLOSED
+                    if (
+                        db_row
+                        and s_onsitego.lower() == "closed"
+                        and s_sheet_status.upper() != "CLOSED"
+                        and str(db_row.get("Status") or "").strip().lower() in AUTO_COMPLETE_OPEN_STATUSES
+                    ):
+                        if _maybe_auto_complete_closed_claim(cid, s_date, s_sheet_status, s_sr_no, db_row):
+                            updates_made = True
                         
                 if updates_made:
                     global CLAIMS_CACHE
@@ -5004,7 +5319,8 @@ def start_sheet_poller():
     t = threading.Thread(target=poller, daemon=True)
     t.start()
 
-start_sheet_poller()
+if not os.environ.get("DISABLE_SHEET_POLLER"):
+    start_sheet_poller()
 
 
 # ==========================================
