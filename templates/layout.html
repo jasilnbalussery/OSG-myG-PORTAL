@@ -81,6 +81,10 @@
                     class="nav-item {% if request.blueprint == 'email_rejection' %}active{% endif %}">
                     <i class="ri-mail-close-line"></i> Email Rejection
                 </a>
+                <a href="{{ url_for('weekly_escalation.weekly_escalation_page') }}"
+                    class="nav-item {% if request.blueprint == 'weekly_escalation' %}active{% endif %}">
+                    <i class="ri-alarm-warning-line"></i> Weekly Escalation
+                </a>
                 {% endif %}
             </nav>
 

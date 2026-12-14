@@ -5919,6 +5919,25 @@ try:
 except Exception as _rej_err:
     logging.error(f"[EMAIL_REJ] Failed to register Email Rejection Blueprint: {_rej_err}", exc_info=True)
 
+# Register Weekly OSG Escalation Blueprint (/weekly-escalation) from 'escalation age 20/'
+try:
+    import importlib.util as _importlib_util
+    import sys as _sys
+
+    _wesc_path = os.path.join(BASE_DIR, "escalation age 20", "weekly_escalation_bp.py")
+    _wesc_spec = _importlib_util.spec_from_file_location("weekly_escalation_bp", _wesc_path)
+    _wesc_mod = _importlib_util.module_from_spec(_wesc_spec)
+    _sys.modules["weekly_escalation_bp"] = _wesc_mod
+    _wesc_spec.loader.exec_module(_wesc_mod)
+
+    _wesc_mod.register_weekly_escalation_hooks(fetch_claims_from_db, invalidate_cache)
+    app.register_blueprint(_wesc_mod.weekly_esc_bp)
+    if not os.environ.get("DISABLE_SHEET_POLLER"):
+        _wesc_mod.start_weekly_escalation_scheduler()
+    logging.info("[WEEKLY_ESC] Registered Weekly OSG Escalation Blueprint at /weekly-escalation (from 'escalation age 20/')")
+except Exception as _wesc_err:
+    logging.error(f"[WEEKLY_ESC] Failed to register Weekly Escalation Blueprint: {_wesc_err}", exc_info=True)
+
 if __name__ == '__main__':
     port = int(os.environ.get("PORT", 3000))
     app.run(
